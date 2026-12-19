@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { margin: 0; width: 320px; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 13px; color: #131722; background: #fff; }
+    .wrap { padding: 14px 15px 15px; display: flex; flex-direction: column; gap: 10px; }
+    .head { display: flex; align-items: center; gap: 9px; }
+    .logo { width: 34px; height: 34px; border-radius: 10px; background: linear-gradient(135deg, #ff6a00, #ff9a3c); display: grid; place-items: center; color: #fff; font-size: 17px; flex: none; }
+    h1 { font-size: 14.5px; margin: 0; }
+    .sub { font-size: 12px; color: #6b7280; margin-top: 2px; }
+    .tip { font-size: 12px; line-height: 1.65; color: #7c2d12; background: #fff2e6; border: 1px solid #ffd7b5; border-radius: 10px; padding: 8px 10px; }
+    .port { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: #394153; }
+    .port input { width: 68px; height: 28px; border: 1px solid #d5d9e4; border-radius: 7px; padding: 0 7px; font-size: 12.5px; }
+    button { height: 36px; border: none; border-radius: 9px; background: linear-gradient(135deg, #ff6a00, #ff9f43); color: #fff; font-weight: 650; font-size: 13.5px; cursor: pointer; }
+    button:disabled { opacity: 0.6; cursor: default; }
+    .status { font-size: 12.5px; line-height: 1.6; border-radius: 9px; padding: 8px 10px; display: none; white-space: pre-wrap; word-break: break-word; }
+    .status.ok { display: block; background: #e6f6ec; color: #166534; }
+    .status.err { display: block; background: #fdecec; color: #991b1b; }
+    .status.info { display: block; background: #e9f0ff; color: #1e3a8a; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <div class="logo">◎</div>
+      <div>
+        <h1>闲鱼 Cookie 导入助手</h1>
+        <div class="sub">只读取 *.goofish.com 的 Cookie</div>
+      </div>
+    </div>
+    <div class="tip">点击后会把当前浏览器中已登录的闲鱼 Cookie 发送到本机「闲鱼行情雷达」，不会上传到任何外部服务器。请先在当前浏览器登录 www.goofish.com。</div>
+    <div class="port">
+      <span>行情雷达端口</span>
+      <input id="port" type="number" min="1" max="65535" value="8000" aria-label="端口">
+      <span>（默认 8000）</span>
+    </div>
+    <button id="go">一键导入到闲鱼行情雷达</button>
+    <div id="status" class="status"></div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

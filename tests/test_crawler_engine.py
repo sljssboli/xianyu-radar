@@ -1,0 +1,484 @@
+from __future__ import annotations
+
+import asyncio
+import random
+from datetime import datetime, timedelta
+
+import pytest
+
+from app import repository, seed
+from app.config import AppSettings
+from app.crawler import (
+    CrawlerBudgetExceeded,
+    CrawlerBusy,
+    CrawlerCooldown,
+    CrawlerEngine,
+    MonitorNotFound,
+)
+from app.preferences import DEFAULT_CRAWLER_SETTINGS, load_crawler_settings, save_crawler_settings
+from app.sources.base import (
+    BaseSource,
+    ChallengeDetected,
+    CrawlContext,
+    CrawlPage,
+    ListingDTO,
+    SourceError,
+)
+from app.sources.demo import DemoSource
+
+
+class FakeClock:
+    def __init__(self, start: datetime | None = None):
+        self.now = start or datetime(2026, 12, 18, 10, 0, 0).astimezone().replace(microsecond=0)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **kwargs) -> None:
+        self.now = self.now + timedelta(**kwargs)
+
+
+class ScriptedSource(BaseSource):
+    name = "fake"
+    label = "测试数据源"
+    requires_network = True
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.calls: list[int] = []
+        self.closed = 0
+
+    async def fetch_page(self, monitor, page, ctx: CrawlContext) -> CrawlPage:
+        if self.requires_network:
+            await ctx.before_request()
+        self.calls.append(page)
+        outcome = self.pages[min(page, len(self.pages)) - 1]
+        if isinstance(outcome, Exception):
+            raise outcome
+        if callable(outcome):
+            return outcome(monitor, page, ctx)
+        return outcome
+
+    async def close(self) -> None:
+        self.closed += 1
+
+
+class SlowSource(BaseSource):
+    name = "slow"
+    label = "慢速源"
+    requires_network = False
+
+    async def fetch_page(self, monitor, page, ctx: CrawlContext) -> CrawlPage:
+        await asyncio.sleep(0.05)
+        return CrawlPage(items=[ListingDTO("slow-1", "慢速商品", 100.0)], has_more=False)
+
+
+def dto(item_id: str, price: float, title: str | None = None) -> ListingDTO:
+    return ListingDTO(
+        platform_item_id=item_id,
+        title=title or f"测试商品 {item_id}",
+        price=price,
+        seller_name="测试卖家",
+        location="上海",
+    )
+
+
+def make_engine(db, app_settings, clock, source, **settings_overrides):
+    settings = dict(DEFAULT_CRAWLER_SETTINGS)
+    settings.update(
+        {
+            "min_delay_seconds": 0.0,
+            "max_delay_seconds": 0.0,
+            "page_delay_min_seconds": 0.0,
+            "page_delay_max_seconds": 0.0,
+            "long_break_every": 0,
+            "long_break_minutes": 0,
+            "session_rotate_after": 0,
+            "daily_request_limit": 0,
+            "block_cooldown_minutes": 45,
+            "warmup_enabled": False,
+        }
+    )
+    settings.update(settings_overrides)
+    save_crawler_settings(db, settings)
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    engine = CrawlerEngine(
+        db,
+        app_settings,
+        now_fn=clock,
+        sleep_fn=fake_sleep,
+        rng=random.Random(42),
+        sources={source.name: source, "demo": DemoSource()},
+    )
+    return engine, sleeps
+
+
+def create_fake_monitor(db, clock, source_name="fake", **overrides):
+    data = {
+        "name": "测试品类",
+        "keyword": "DDR5 5600 16G",
+        "source": source_name,
+        "interval_minutes": 30,
+        "max_pages": 2,
+        "enabled": True,
+        "target_price": None,
+    }
+    data.update(overrides)
+    with db.session() as conn:
+        return repository.create_monitor(conn, data, clock())
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_demo_run_success_creates_snapshot_and_schedule(app_settings, db):
+    clock = FakeClock()
+    seed.seed_demo(db, clock())
+    engine, sleeps = make_engine(db, app_settings, clock, ScriptedSource([]))
+    run_record = run(engine.run_monitor(1, trigger="manual"))
+    assert run_record["status"] == "success"
+    assert run_record["pages"] == 1
+    assert run_record["items_found"] > 0
+    assert run_record["new_items"] == 0
+    assert run_record["trigger"] == "manual"
+    assert run_record["finished_at"] is not None
+    assert run_record["details"]["snapshot_id"] is not None
+    with db.session() as conn:
+        monitor = repository.get_monitor(conn, 1)
+        snaps = conn.execute("SELECT COUNT(*) AS c FROM snapshots WHERE monitor_id = 1 AND run_id = ?", (run_record["id"],)).fetchone()["c"]
+        logs = repository.get_logs(conn, run_id=run_record["id"], limit=50)
+    assert snaps == 1
+    assert monitor["last_crawled_at"] == run_record["finished_at"]
+    assert monitor["next_crawl_at"] is not None
+    assert monitor["next_crawl_at"] > run_record["finished_at"]
+    assert len(logs) >= 3
+    status = engine.status()
+    assert status["running"] is False
+    assert status["daily_budget"]["used"] == 0  # 演示源不消耗闲鱼请求预算
+    assert status["last_run"]["id"] == run_record["id"]
+
+
+def test_real_source_pacing_challenge_cooldown_and_recovery(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock, max_pages=2)
+    source = ScriptedSource([ChallengeDetected("触发平台风控校验（RGV587），需要人工验证")])
+    engine, sleeps = make_engine(db, app_settings, clock, source)
+
+    blocked = run(engine.run_monitor(monitor["id"]))
+    assert blocked["status"] == "blocked"
+    assert "RGV587" in blocked["message"]
+    assert blocked["pages"] == 0  # 首页尚未解析成功，不计入已完成页数
+    assert blocked["details"]["cooldown_until"] is not None
+    assert source.closed == 1
+    status = engine.status()
+    assert status["cooldown_until"] is not None
+    assert status["cooldown_remaining_seconds"] == 45 * 60
+    assert status["daily_budget"]["used"] == 1
+
+    with pytest.raises(CrawlerCooldown) as exc:
+        run(engine.run_monitor(monitor["id"]))
+    assert exc.value.extra["remaining_seconds"] > 0
+    assert len(source.calls) == 1  # 冷却期间不会再访问数据源
+    assert run(engine.scheduler_tick()) is None
+    assert len(source.calls) == 1
+
+    clock.advance(minutes=46)
+    blocked_again = run(engine.run_monitor(monitor["id"]))
+    assert blocked_again["status"] == "blocked"
+    assert len(source.calls) == 2
+    with db.session() as conn:
+        logs = [row["message"] for row in repository.get_logs(conn, limit=100)]
+    assert any("冷却结束" in message for message in logs)
+
+
+def test_partial_pages_are_saved_when_second_page_hits_challenge(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock, max_pages=3)
+    source = ScriptedSource(
+        [
+            CrawlPage(items=[dto("A1", 350.0), dto("A2", 360.0)], has_more=True, total=40),
+            ChallengeDetected("平台下发 x5sec 安全校验"),
+        ]
+    )
+    engine, sleeps = make_engine(db, app_settings, clock, source, page_delay_min_seconds=6, page_delay_max_seconds=6)
+    record = run(engine.run_monitor(monitor["id"]))
+    assert record["status"] == "blocked"
+    assert record["pages"] == 1
+    assert record["items_found"] == 2
+    assert record["new_items"] == 2
+    assert record["details"]["complete"] is False
+    assert record["details"]["applied"]["new_items"] == 2
+    assert record["details"]["cooldown_until"] is not None
+    assert sleeps == [6.0]  # 翻页停顿确实发生
+    assert source.calls == [1, 2]
+    with db.session() as conn:
+        listings = repository.list_listings(conn, monitor["id"], limit=10)
+        snaps = conn.execute("SELECT COUNT(*) AS c FROM snapshots WHERE monitor_id = ?", (monitor["id"],)).fetchone()["c"]
+    assert listings["counts"]["active"] == 2
+    assert listings["items"][0]["price"] == 350.0
+    assert snaps == 1
+
+
+def test_empty_result_does_not_end_existing_listings_and_schedules_retry(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock)
+    source = ScriptedSource([CrawlPage(items=[dto("B1", 200.0), dto("B2", 210.0)], has_more=False)])
+    engine, _sleeps = make_engine(db, app_settings, clock, source)
+    first = run(engine.run_monitor(monitor["id"]))
+    assert first["status"] == "success"
+    clock.advance(minutes=31)
+
+    source.pages = [CrawlPage(items=[], has_more=False)]
+    second = run(engine.run_monitor(monitor["id"]))
+    assert second["status"] == "failed"
+    assert second["ended_items"] == 0
+    assert second["details"]["snapshot_id"] is None
+    with db.session() as conn:
+        listings = repository.list_listings(conn, monitor["id"], limit=10)
+        monitor_row = repository.get_monitor(conn, monitor["id"])
+    assert listings["counts"]["active"] == 2
+    assert listings["counts"]["sold"] == 0
+    # 空结果会延后重试（至少比正常间隔更晚）
+    assert monitor_row["next_crawl_at"] > clock.now.isoformat(timespec="seconds")
+
+
+def test_budget_long_break_and_pacing(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock, max_pages=2)
+    source = ScriptedSource(
+        [
+            CrawlPage(items=[dto("C1", 100.0)], has_more=True),
+            CrawlPage(items=[dto("C2", 110.0)], has_more=False),
+        ]
+    )
+    engine, sleeps = make_engine(
+        db,
+        app_settings,
+        clock,
+        source,
+        page_delay_min_seconds=5,
+        page_delay_max_seconds=5,
+        long_break_every=2,
+        long_break_minutes=1,
+        daily_request_limit=3,
+    )
+    first = run(engine.run_monitor(monitor["id"]))
+    assert first["status"] == "success"
+    assert source.calls == [1, 2]
+    # 第一次运行只有翻页停顿 5s；第 3 次请求前才触发长休息（60s ±15%）
+    assert sleeps == [5.0]
+    assert engine.status()["daily_budget"]["used"] == 2
+
+    clock.advance(minutes=31)
+    second = run(engine.run_monitor(monitor["id"]))
+    assert second["status"] == "partial"
+    assert "预算" in second["message"]
+    assert engine.status()["daily_budget"]["used"] == 3
+    # 第 3 次请求前长休息，随后第 2 页因预算耗尽被拦截（此前翻页停顿 5s 已发生）
+    assert 51.0 <= sleeps[1] <= 69.0
+    assert sleeps[2] == 5.0
+
+    clock.advance(minutes=31)
+    with pytest.raises(CrawlerBudgetExceeded):
+        run(engine.run_monitor(monitor["id"]))
+    # 预算耗尽时调度器不会选择网络数据源
+    with db.session() as conn:
+        repository.update_crawl_schedule(conn, monitor["id"], last_crawled_at=None, next_crawl_at=clock.now.isoformat(timespec="seconds"))
+    assert run(engine.scheduler_tick()) is None
+    assert len(source.calls) == 3
+
+
+def test_busy_while_running_and_missing_monitor(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock, source_name="slow")
+    save_crawler_settings(db, DEFAULT_CRAWLER_SETTINGS)
+    engine = CrawlerEngine(
+        db, app_settings, now_fn=clock, sources={"slow": SlowSource()}, tick_seconds=5.0
+    )
+
+    async def scenario():
+        task = asyncio.create_task(engine.run_monitor(monitor["id"]))
+        while not engine._run_lock.locked():
+            await asyncio.sleep(0)
+        with pytest.raises(CrawlerBusy) as exc_info:
+            await engine.run_monitor(monitor["id"])
+        assert exc_info.value.extra["current"]["monitor_id"] == monitor["id"]
+        assert engine.status()["running"] is True
+        result = await task
+        return result
+
+    result = run(scenario())
+    assert result["status"] == "success"
+    assert engine.status()["running"] is False
+    with pytest.raises(MonitorNotFound):
+        run(engine.run_monitor(99999))
+
+
+def test_xianyu_monitor_without_cookie_is_skipped(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock, source_name="xianyu")
+    save_crawler_settings(db, DEFAULT_CRAWLER_SETTINGS)
+    engine = CrawlerEngine(db, app_settings, now_fn=clock, rng=random.Random(1))
+    record = run(engine.run_monitor(monitor["id"]))
+    assert record["status"] == "skipped"
+    assert record["details"]["code"] == "no_cookie"
+    assert "Cookie" in record["message"]
+    assert engine.status()["cooldown_until"] is None
+    with db.session() as conn:
+        row = repository.get_monitor(conn, monitor["id"])
+    assert row["next_crawl_at"] is not None
+    assert row["last_crawled_at"] is None
+
+
+def test_scheduler_tick_respects_pause_hours_and_runs_due_demo(app_settings, db):
+    clock = FakeClock()
+    seed.seed_demo(db, clock())
+    engine, _sleeps = make_engine(db, app_settings, clock, ScriptedSource([]))
+    due_time = (clock.now - timedelta(minutes=1)).isoformat(timespec="seconds")
+    with db.session() as conn:
+        repository.update_crawl_schedule(conn, 1, last_crawled_at=None, next_crawl_at=due_time)
+
+    save_crawler_settings(db, {"paused": True})
+    assert run(engine.scheduler_tick()) is None
+
+    save_crawler_settings(db, {"paused": False, "active_start": "21:00", "active_end": "23:00"})
+    assert run(engine.scheduler_tick()) is None
+
+    save_crawler_settings(db, {"active_start": "00:00", "active_end": "23:59"})
+    record = run(engine.scheduler_tick())
+    assert record is not None
+    assert record["trigger"] == "scheduler"
+    assert record["monitor_id"] == 1
+    assert record["status"] == "success"
+    with db.session() as conn:
+        row = repository.get_monitor(conn, 1)
+    assert row["next_crawl_at"] > clock.now.isoformat(timespec="seconds")
+    # 再到期的下一个监控会被调度
+    with db.session() as conn:
+        repository.update_crawl_schedule(conn, 2, last_crawled_at=None, next_crawl_at=due_time)
+    second = run(engine.scheduler_tick())
+    assert second is not None and second["monitor_id"] == 2
+
+
+def test_source_error_is_recorded_as_failed_and_next_run_delayed(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock)
+    source = ScriptedSource([SourceError("闲鱼服务暂时不可用（HTTP 502）")])
+    engine, _sleeps = make_engine(db, app_settings, clock, source)
+    record = run(engine.run_monitor(monitor["id"]))
+    assert record["status"] == "failed"
+    assert "502" in record["message"]
+    assert engine.status()["cooldown_until"] is None
+    with db.session() as conn:
+        row = repository.get_monitor(conn, monitor["id"])
+        logs = repository.get_logs(conn, run_id=record["id"], limit=20)
+    assert row["next_crawl_at"] is not None
+    assert any(log["level"] == "error" for log in logs)
+
+
+def test_all_filtered_results_produce_clear_failure_and_recover_after_relaxing(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(
+        db,
+        clock,
+        filters={
+            "required_keywords": [],
+            "exclude_keywords": ["求购"],
+            "min_price": 150,
+            "max_price": 800,
+        },
+    )
+    real_items = [
+        dto("X1", 1180.0, "镁光 DDR5 5600 16G 笔记本内存 拆机 单条"),
+        dto("X2", 1260.0, "三星 DDR5 5600 16G 笔记本内存 单条 99新"),
+    ]
+    source = ScriptedSource([CrawlPage(items=real_items, has_more=False, total=2)])
+    engine, _sleeps = make_engine(db, app_settings, clock, source)
+    record = run(engine.run_monitor(monitor["id"]))
+    assert record["status"] == "failed"
+    assert record["details"]["error_kind"] == "filtered"
+    assert record["details"]["raw_items"] == 2
+    assert record["details"]["filtered_out"] == 2
+    assert record["details"]["snapshot_id"] is None
+    assert "全部被筛选规则过滤" in record["message"]
+    assert "最高价 ≤ ¥800" in record["message"]
+    assert "镁光" in record["message"] and "1180" in record["message"]
+    assert "放宽筛选条件" in record["message"]
+    assert record["items_found"] == 0
+
+    with db.session() as conn:
+        assert repository.list_listings(conn, monitor["id"])["total"] == 0
+        monitor_row = repository.get_monitor(conn, monitor["id"])
+        detail = repository.monitor_with_stats(conn, monitor_row, clock())
+        logs = repository.get_logs(conn, run_id=record["id"], limit=30)
+    assert detail["last_run"]["id"] == record["id"]
+    assert detail["last_run"]["status"] == "failed"
+    assert any("过滤掉 2 条" in log["message"] and "高于筛选最高价" in log["message"] for log in logs)
+
+    # 放宽价格区间后，同一批真实结果即可正常写入行情
+    with db.session() as conn:
+        repository.update_monitor(conn, monitor["id"], {"filters": {"required_keywords": [], "exclude_keywords": ["求购"]}}, clock())
+    clock.advance(minutes=31)
+    ok = run(engine.run_monitor(monitor["id"]))
+    assert ok["status"] == "success"
+    assert ok["items_found"] == 2
+    assert ok["new_items"] == 2
+    assert ok["details"]["filtered_out"] == 0
+    with db.session() as conn:
+        listing_res = repository.list_listings(conn, monitor["id"], limit=10)
+        detail = repository.monitor_with_stats(conn, repository.get_monitor(conn, monitor["id"]), clock())
+    assert listing_res["counts"]["active"] == 2
+    assert listing_res["items"][0]["price"] == 1180.0
+    assert detail["last_run"]["status"] == "success"
+    assert detail["stats"]["avg_price"] == 1220.0
+
+
+def test_native_xianyu_filters_returning_nothing_report_clear_failure(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(
+        db,
+        clock,
+        filters={"xianyu_sort": "publish_3", "xianyu_quick_filters": ["filterNew", "filterFreePostage"]},
+    )
+    source = ScriptedSource([CrawlPage(items=[], has_more=False, total=0)])
+    engine, _sleeps = make_engine(db, app_settings, clock, source)
+    record = run(engine.run_monitor(monitor["id"]))
+    assert record["status"] == "failed"
+    assert record["details"]["error_kind"] == "filtered"
+    assert record["details"]["snapshot_id"] is None
+    assert "闲鱼搜索没有返回任何商品" in record["message"]
+    assert "闲鱼排序「新发布（3天内）」" in record["message"]
+    assert "闲鱼筛选 包邮、全新" in record["message"]
+    assert "放宽筛选条件" in record["message"]
+    with db.session() as conn:
+        logs = repository.get_logs(conn, run_id=record["id"], limit=30)
+    assert any("本次巡检筛选条件" in log["message"] for log in logs)
+
+
+def test_filter_listings_applies_keyword_and_price_rules():
+    from app.crawler import filter_listings
+
+    items = [
+        dto("1", 349.0, "海力士 DDR5 5600 16G 笔记本内存 单条 99新"),
+        dto("2", 120.0, "DDR5 5600 16G 笔记本内存 散热马甲"),
+        dto("3", 420.0, "求购 DDR5 5600 16G 笔记本内存"),
+        dto("4", 900.0, "DDR5 5600 16G 笔记本内存 32G 套装"),
+        dto("5", 360.0, "英睿达 DDR5 5600 16G 笔记本内存 拆机"),
+    ]
+    filters = {
+        "required_keywords": ["DDR5", "16G"],
+        "exclude_keywords": ["求购", "散热", "32G"],
+        "min_price": 150,
+        "max_price": 800,
+    }
+    kept, dropped = filter_listings(items, filters)
+    assert [item.platform_item_id for item in kept] == ["1", "5"]
+    assert dropped == 3
+    assert filter_listings(items, {}) == (items, 0)
+    kept2, dropped2 = filter_listings(items, {"exclude_keywords": "求购, 32G"})
+    assert len(kept2) == 3 and dropped2 == 2

@@ -1,0 +1,866 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+from datetime import datetime, timedelta
+from typing import Any, Awaitable, Callable
+
+from . import repository
+from .config import AppSettings
+from .db import Database
+from .preferences import effective_cookie, load_crawler_settings
+from .sources.base import (
+    BaseSource,
+    BudgetExceeded,
+    ChallengeDetected,
+    CrawlContext,
+    CrawlPage,
+    ListingDTO,
+    SourceError,
+)
+from .sources.demo import DemoSource
+from .sources.xianyu import (
+    XIANYU_QUICK_FILTERS,
+    XIANYU_SORT_LABELS,
+    XianyuSource,
+    normalize_xianyu_quick_filters,
+    normalize_xianyu_sort,
+)
+from .timeutil import add_seconds, day_key, in_active_hours, local_now, next_active_start, parse_dt, to_iso
+
+logger = logging.getLogger("xianyu_radar.crawler")
+
+TRIGGER_LABELS = {"manual": "手动", "scheduler": "定时"}
+LEVEL_MAP = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warn": logging.WARNING,
+    "warning": logging.WARNING,
+    "error": logging.ERROR,
+}
+
+
+class CrawlerError(Exception):
+    status_code = 400
+    code = "crawler_error"
+
+    def __init__(self, message: str, *, extra: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.message = message
+        self.extra = extra or {}
+
+
+class MonitorNotFound(CrawlerError):
+    status_code = 404
+    code = "monitor_not_found"
+
+
+class UnknownSource(CrawlerError):
+    status_code = 400
+    code = "unknown_source"
+
+
+class CrawlerBusy(CrawlerError):
+    status_code = 409
+    code = "crawler_busy"
+
+
+class CrawlerCooldown(CrawlerError):
+    status_code = 429
+    code = "cooldown"
+
+
+class CrawlerBudgetExceeded(CrawlerError):
+    status_code = 429
+    code = "budget_exhausted"
+
+
+def _fmt_duration(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    if seconds >= 3600:
+        return f"{seconds // 3600} 小时 {(seconds % 3600) // 60} 分钟"
+    if seconds >= 60:
+        return f"{seconds // 60} 分 {seconds % 60} 秒"
+    return f"{seconds} 秒"
+
+
+def _clean_keyword_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        value = value.replace("，", ",").split(",")
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(item).strip().lower() for item in value if str(item).strip()]
+
+
+def _filter_price(filters: dict[str, Any], key: str) -> float | None:
+    raw = filters.get(key)
+    if raw is None or raw == "":
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
+def filter_rejection_reason(dto: ListingDTO, filters: Any) -> str | None:
+    if not isinstance(filters, dict) or not filters:
+        return None
+    required = _clean_keyword_list(filters.get("required_keywords"))
+    excluded = _clean_keyword_list(filters.get("exclude_keywords"))
+    min_price = _filter_price(filters, "min_price")
+    max_price = _filter_price(filters, "max_price")
+    title = (dto.title or "").lower()
+    if required and not any(keyword in title for keyword in required):
+        return "标题不包含必含关键词"
+    if excluded:
+        hits = [keyword for keyword in excluded if keyword in title]
+        if hits:
+            return f"标题含排除词「{hits[0]}」"
+    if min_price is not None and dto.price < min_price:
+        return f"价格 ¥{dto.price:g} 低于筛选最低价 ¥{min_price:g}"
+    if max_price is not None and dto.price > max_price:
+        return f"价格 ¥{dto.price:g} 高于筛选最高价 ¥{max_price:g}"
+    return None
+
+
+def filter_listings(items: list[ListingDTO], filters: Any) -> tuple[list[ListingDTO], int]:
+    if not isinstance(filters, dict) or not filters:
+        return items, 0
+    kept = [dto for dto in items if filter_rejection_reason(dto, filters) is None]
+    return kept, len(items) - len(kept)
+
+
+def explain_filter_rejections(items: list[ListingDTO], filters: Any, limit: int = 2) -> list[str]:
+    examples: list[str] = []
+    for dto in items:
+        reason = filter_rejection_reason(dto, filters)
+        if not reason:
+            continue
+        title = (dto.title or "").strip()
+        if len(title) > 26:
+            title = title[:26] + "…"
+        examples.append(f"「{title}」¥{dto.price:g}（{reason}）")
+        if len(examples) >= limit:
+            break
+    return examples
+
+
+def describe_filters(filters: Any) -> str:
+    if not isinstance(filters, dict) or not filters:
+        return "未设置筛选规则"
+    parts: list[str] = []
+    min_price = _filter_price(filters, "min_price")
+    max_price = _filter_price(filters, "max_price")
+    if min_price is not None:
+        parts.append(f"最低价 ≥ ¥{min_price:g}")
+    if max_price is not None:
+        parts.append(f"最高价 ≤ ¥{max_price:g}")
+    sort = normalize_xianyu_sort(filters.get("xianyu_sort"))
+    if sort:
+        parts.append(f"闲鱼排序「{XIANYU_SORT_LABELS.get(sort, sort)}」")
+    quick_filters = normalize_xianyu_quick_filters(filters.get("xianyu_quick_filters"))
+    if quick_filters:
+        parts.append("闲鱼筛选 " + "、".join(XIANYU_QUICK_FILTERS[token] for token in quick_filters))
+    required = _clean_keyword_list(filters.get("required_keywords"))
+    excluded = _clean_keyword_list(filters.get("exclude_keywords"))
+    if required:
+        parts.append("必含 " + "、".join(required[:4]))
+    if excluded:
+        parts.append("排除 " + "、".join(excluded[:6]))
+    return "，".join(parts) if parts else "未设置筛选规则"
+
+
+class CrawlerEngine:
+    """单飞巡检引擎：同一时刻只运行一个巡检任务，并统一执行拟人节奏、预算与风控冷却。"""
+
+    def __init__(
+        self,
+        db: Database,
+        app_settings: AppSettings,
+        *,
+        now_fn: Callable[[], datetime] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        rng: random.Random | None = None,
+        sources: dict[str, BaseSource] | None = None,
+        tick_seconds: float = 5.0,
+    ):
+        self.db = db
+        self.app_settings = app_settings
+        self._now = now_fn or local_now
+        self._sleep = sleep_fn or asyncio.sleep
+        self.rng = rng or random.Random()
+        if sources is None:
+            sources = {
+                "demo": DemoSource(),
+                "xianyu": XianyuSource(app_settings, rng=self.rng),
+            }
+        self.sources: dict[str, BaseSource] = sources
+        self.tick_seconds = tick_seconds
+        self._task: asyncio.Task[Any] | None = None
+        self._run_lock = asyncio.Lock()
+        self._current: dict[str, Any] | None = None
+        self._tick = 0
+        self._next_allowed_at: datetime | None = None
+
+    # ------------------------------------------------------------------ basics
+    def now(self) -> datetime:
+        return self._now()
+
+    def _log(
+        self,
+        run_id: int | None,
+        monitor_id: int | None,
+        level: str,
+        message: str,
+    ) -> None:
+        level = level if level in LEVEL_MAP else "info"
+        with self.db.session() as conn:
+            repository.add_log(conn, level, message, self.now(), run_id=run_id, monitor_id=monitor_id)
+        logger.log(LEVEL_MAP[level], "[run=%s monitor=%s] %s", run_id, monitor_id, message)
+
+    def log(self, level: str, message: str, *, monitor_id: int | None = None, run_id: int | None = None) -> None:
+        self._log(run_id, monitor_id, level, message)
+
+    # --------------------------------------------------------------- scheduler
+    async def start(self) -> None:
+        if self._task is not None and not self._task.done():
+            return
+        self._task = asyncio.create_task(self._scheduler_loop(), name="xianyu-radar-scheduler")
+
+    async def stop(self) -> None:
+        task = self._task
+        self._task = None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+        for source in self.sources.values():
+            try:
+                await source.close()
+            except Exception:
+                pass
+
+    async def _scheduler_loop(self) -> None:
+        while True:
+            try:
+                await self.scheduler_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("scheduler tick failed")
+                self._log(None, None, "error", "调度循环出现异常，已记录并继续运行")
+            await self._sleep(self.tick_seconds)
+
+    async def scheduler_tick(self) -> dict[str, Any] | None:
+        if self._run_lock.locked():
+            return None
+        settings = load_crawler_settings(self.db)
+        if not settings.get("scheduler_enabled") or settings.get("paused"):
+            return None
+        now = self.now()
+        if not in_active_hours(now, str(settings.get("active_start")), str(settings.get("active_end"))):
+            return None
+        if self._next_allowed_at is not None and now < self._next_allowed_at:
+            return None
+
+        cooldown = self._cooldown_until()
+        if cooldown is not None and now >= cooldown:
+            await self._clear_expired_cooldown(now)
+            cooldown = None
+
+        with self.db.session() as conn:
+            due = repository.get_due_monitors(conn, to_iso(now))
+        if not due:
+            return None
+
+        budget_remaining = self._budget_remaining(now, settings)
+        candidate: dict[str, Any] | None = None
+        for monitor in due:
+            source = self.sources.get(monitor.get("source") or "")
+            if source is None:
+                continue
+            if source.requires_network:
+                if cooldown is not None and now < cooldown:
+                    continue
+                if budget_remaining is not None and budget_remaining <= 0:
+                    continue
+            candidate = monitor
+            break
+        if candidate is None:
+            return None
+
+        try:
+            run = await self.run_monitor(int(candidate["id"]), trigger="scheduler")
+        except CrawlerCooldown:
+            return None
+        except CrawlerBudgetExceeded as exc:
+            self._log(None, int(candidate["id"]), "warn", f"调度跳过：{exc.message}")
+            return None
+        except CrawlerBusy:
+            return None
+        except CrawlerError as exc:
+            self._log(None, int(candidate["id"]), "warn", f"调度巡检失败：{exc.message}")
+            return None
+        return run
+
+    # ------------------------------------------------------------------ status
+    def status(self) -> dict[str, Any]:
+        now = self.now()
+        settings = load_crawler_settings(self.db)
+        cooldown = self._cooldown_until()
+        remaining = 0
+        if cooldown is not None:
+            remaining = int((cooldown - now).total_seconds())
+            if remaining <= 0:
+                cooldown = None
+                remaining = 0
+        limit = self._budget_limit(settings)
+        used = self._budget_used(now)
+        with self.db.session() as conn:
+            next_row = conn.execute("SELECT MIN(next_crawl_at) AS t FROM monitors WHERE enabled = 1").fetchone()
+            last_runs = repository.get_runs(conn, 1)
+        session_info: dict[str, Any] | None = None
+        xianyu = self.sources.get("xianyu")
+        if xianyu is not None:
+            session_info = xianyu.session_info()
+            session_info["cookie_configured"] = bool(effective_cookie(settings, self.app_settings))
+        return {
+            "running": self._run_lock.locked(),
+            "current": dict(self._current) if self._current else None,
+            "scheduler_running": self._task is not None and not self._task.done(),
+            "tick_seconds": self.tick_seconds,
+            "paused": bool(settings.get("paused")),
+            "scheduler_enabled": bool(settings.get("scheduler_enabled")),
+            "cooldown_until": to_iso(cooldown) if cooldown else None,
+            "cooldown_remaining_seconds": remaining,
+            "daily_budget": {
+                "date": day_key(now),
+                "used": used,
+                "limit": limit,
+                "remaining": max(0, limit - used) if limit > 0 else None,
+            },
+            "next_crawl_at": next_row["t"] if next_row else None,
+            "in_active_hours": in_active_hours(now, str(settings.get("active_start")), str(settings.get("active_end"))),
+            "last_run": last_runs[0] if last_runs else None,
+            "source_session": session_info,
+            "server_time": to_iso(now),
+        }
+
+    # ------------------------------------------------------- runtime helpers
+    def _cooldown_until(self) -> datetime | None:
+        raw = self.db.get_runtime_state("cooldown_until")
+        if not raw:
+            return None
+        try:
+            return parse_dt(raw)
+        except Exception:
+            return None
+
+    async def _clear_expired_cooldown(self, now: datetime) -> None:
+        until = self._cooldown_until()
+        if until is None or now < until:
+            return
+        self.db.set_runtime_state("cooldown_until", None)
+        xianyu = self.sources.get("xianyu")
+        if xianyu is not None:
+            await xianyu.close()
+        self._log(None, None, "info", "风控冷却结束：已关闭旧会话，恢复后首次访问会重新预热")
+
+    def _budget_limit(self, settings: dict[str, Any]) -> int:
+        try:
+            return max(0, int(settings.get("daily_request_limit") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _budget_used(self, now: datetime) -> int:
+        state = self.db.get_runtime_state("daily_budget", {})
+        if not isinstance(state, dict) or state.get("date") != day_key(now):
+            return 0
+        try:
+            return int(state.get("count") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _budget_remaining(self, now: datetime, settings: dict[str, Any]) -> int | None:
+        limit = self._budget_limit(settings)
+        if limit <= 0:
+            return None
+        return max(0, limit - self._budget_used(now))
+
+    async def _before_network_request(self, settings: dict[str, Any], run_id: int, monitor_id: int) -> None:
+        now = self.now()
+        limit = self._budget_limit(settings)
+        used = self._budget_used(now)
+        if limit > 0 and used >= limit:
+            raise BudgetExceeded(f"已达到每日请求预算上限（{limit} 次），今日不再访问外部平台")
+        since_break = int(self.db.get_runtime_state("requests_since_break", 0) or 0)
+        every = int(settings.get("long_break_every") or 0)
+        if every > 0 and since_break >= every:
+            minutes = float(settings.get("long_break_minutes") or 0)
+            if minutes > 0:
+                pause = minutes * 60 * self.rng.uniform(0.85, 1.15)
+                self._log(
+                    run_id,
+                    monitor_id,
+                    "info",
+                    f"已连续请求 {since_break} 次，进入 {pause / 60:.1f} 分钟长休息（拟人节奏）",
+                )
+                await self._sleep(pause)
+            since_break = 0
+        self.db.set_runtime_state("daily_budget", {"date": day_key(now), "count": used + 1})
+        self.db.set_runtime_state("requests_since_break", since_break + 1)
+
+    def _jitter_factor(self, settings: dict[str, Any]) -> float:
+        try:
+            pct = max(0.0, min(float(settings.get("jitter_pct") or 0), 50.0)) / 100.0
+        except (TypeError, ValueError):
+            pct = 0.0
+        return 1.0 + self.rng.uniform(-pct, pct)
+
+    def compute_next_crawl(
+        self,
+        monitor: dict[str, Any],
+        settings: dict[str, Any],
+        now: datetime,
+        *,
+        extra_seconds: float = 0.0,
+        not_before: datetime | None = None,
+    ) -> str:
+        interval = max(1, int(monitor.get("interval_minutes") or 30)) * 60
+        candidate = add_seconds(now, interval * self._jitter_factor(settings) + extra_seconds)
+        if not_before is not None and candidate < not_before:
+            candidate = not_before
+        if not in_active_hours(candidate, str(settings.get("active_start")), str(settings.get("active_end"))):
+            candidate = next_active_start(candidate, str(settings.get("active_start"))) + timedelta(
+                seconds=self.rng.uniform(0, 900)
+            )
+        return to_iso(candidate)
+
+    def _page_delay_seconds(self, settings: dict[str, Any]) -> float:
+        try:
+            lo = max(0.0, float(settings.get("page_delay_min_seconds") or 0))
+            hi = max(lo, float(settings.get("page_delay_max_seconds") or lo))
+        except (TypeError, ValueError):
+            lo, hi = 5.0, 12.0
+        return self.rng.uniform(lo, hi)
+
+    # ------------------------------------------------------------- run logic
+    async def run_monitor(self, monitor_id: int, trigger: str = "manual") -> dict[str, Any]:
+        with self.db.session() as conn:
+            monitor = repository.get_monitor(conn, monitor_id)
+        if monitor is None:
+            raise MonitorNotFound(f"监控项 #{monitor_id} 不存在")
+        source = self.sources.get(monitor.get("source") or "")
+        if source is None:
+            raise UnknownSource(f"未知数据源：{monitor.get('source')}（可选：{', '.join(self.sources)}）")
+        if self._run_lock.locked():
+            current = self._current or {}
+            name = current.get("monitor_name")
+            raise CrawlerBusy(
+                "已有巡检任务正在进行" + (f"（{name}）" if name else ""),
+                extra={"current": current},
+            )
+        async with self._run_lock:
+            try:
+                return await self._run_locked(monitor, source, trigger)
+            except asyncio.CancelledError:
+                raise
+            except CrawlerError:
+                raise
+            except Exception as exc:
+                logger.exception("crawl run crashed")
+                current = self._current or {}
+                run_id = current.get("run_id")
+                if run_id:
+                    try:
+                        with self.db.session() as conn:
+                            repository.finish_run(
+                                conn,
+                                int(run_id),
+                                status="failed",
+                                started=parse_dt(current["started_at"]),
+                                now=self.now(),
+                                message=f"巡检异常中止：{type(exc).__name__}: {exc}",
+                                details={"error_kind": "unexpected"},
+                            )
+                    except Exception:
+                        logger.exception("failed to mark crashed run")
+                raise CrawlerError(f"巡检异常中止：{type(exc).__name__}: {exc}") from exc
+
+    def _record_skipped_run(
+        self,
+        monitor: dict[str, Any],
+        trigger: str,
+        now: datetime,
+        message: str,
+        code: str,
+    ) -> dict[str, Any]:
+        settings = load_crawler_settings(self.db)
+        monitor_id = int(monitor["id"])
+        next_at = self.compute_next_crawl(monitor, settings, now, extra_seconds=self.rng.uniform(600, 1800))
+        with self.db.session() as conn:
+            run_id = repository.create_run(conn, monitor, trigger, now)
+            repository.finish_run(
+                conn,
+                run_id,
+                status="skipped",
+                started=now,
+                now=now,
+                message=message,
+                details={"code": code, "source": monitor.get("source")},
+            )
+            repository.update_crawl_schedule(conn, monitor_id, last_crawled_at=None, next_crawl_at=next_at)
+        self._log(run_id, monitor_id, "warn", f"已跳过巡检：{message}")
+        with self.db.session() as conn:
+            run = repository.get_run(conn, run_id)
+        assert run is not None
+        return run
+
+    async def _run_locked(self, monitor: dict[str, Any], source: BaseSource, trigger: str) -> dict[str, Any]:
+        settings = load_crawler_settings(self.db)
+        cookie = effective_cookie(settings, self.app_settings)
+        started = self.now()
+        monitor_id = int(monitor["id"])
+
+        if source.requires_network:
+            cooldown = self._cooldown_until()
+            if cooldown is not None and cooldown > started:
+                remaining = int((cooldown - started).total_seconds())
+                raise CrawlerCooldown(
+                    f"平台风控冷却中，还需等待 {_fmt_duration(remaining)}，期间不再访问闲鱼",
+                    extra={"cooldown_until": to_iso(cooldown), "remaining_seconds": remaining},
+                )
+            if cooldown is not None:
+                await self._clear_expired_cooldown(started)
+            if source.name == "xianyu" and not cookie:
+                return self._record_skipped_run(
+                    monitor,
+                    trigger,
+                    started,
+                    "未配置闲鱼登录 Cookie：请先在「设置」粘贴浏览器 Cookie，或改用演示数据源",
+                    "no_cookie",
+                )
+            limit = self._budget_limit(settings)
+            used = self._budget_used(started)
+            if limit > 0 and used >= limit:
+                raise CrawlerBudgetExceeded(
+                    f"已达到每日请求预算（{limit} 次），今日不再访问外部平台",
+                    extra={"limit": limit, "used": used},
+                )
+
+        self._tick += 1
+        with self.db.session() as conn:
+            run_id = repository.create_run(conn, monitor, trigger, started)
+        self._current = {
+            "run_id": run_id,
+            "monitor_id": monitor_id,
+            "monitor_name": monitor["name"],
+            "source": source.name,
+            "trigger": trigger,
+            "started_at": to_iso(started),
+        }
+        self._log(
+            run_id,
+            monitor_id,
+            "info",
+            f"开始巡检「{monitor['name']}」（触发：{TRIGGER_LABELS.get(trigger, trigger)}，数据源：{source.label}）",
+        )
+
+        monitor_ctx = dict(monitor)
+        monitor_ctx["_now"] = started
+        ctx = CrawlContext(
+            monitor=monitor_ctx,
+            run_id=run_id,
+            settings=settings,
+            cookie=cookie,
+            tick=self._tick,
+            log=lambda level, msg: self._log(run_id, monitor_id, level, msg),
+            before_request=lambda: self._before_network_request(settings, run_id, monitor_id),
+            sleep=self._sleep,
+        )
+
+        collected: dict[str, ListingDTO] = {}
+        pages_done = 0
+        last_has_more = False
+        error_kind: str | None = None
+        failure_message = ""
+        cooldown_until: datetime | None = None
+        raw_seen = 0
+        filtered_out = 0
+        raw_sample: list[ListingDTO] = []
+
+        try:
+            filter_summary = describe_filters(monitor.get("filters"))
+            if source.requires_network and filter_summary != "未设置筛选规则":
+                ctx.log("info", f"本次巡检筛选条件：{filter_summary}")
+            if source.requires_network:
+                max_pages = max(
+                    1,
+                    min(int(monitor.get("max_pages") or 1), max(1, int(settings.get("max_pages_cap") or 3))),
+                )
+            else:
+                max_pages = 1
+
+            for page in range(1, max_pages + 1):
+                if page > 1:
+                    delay = self._page_delay_seconds(settings)
+                    if delay > 0:
+                        ctx.log("info", f"翻页暂停 {delay:.1f} 秒（拟人节奏）")
+                        await self._sleep(delay)
+                try:
+                    result: CrawlPage = await source.fetch_page(monitor_ctx, page, ctx)
+                except ChallengeDetected as exc:
+                    error_kind = "challenge"
+                    failure_message = f"第 {page} 页触发平台安全校验：{exc.reason}"
+                    break
+                except BudgetExceeded as exc:
+                    error_kind = "budget"
+                    failure_message = str(exc)
+                    break
+                except SourceError as exc:
+                    error_kind = "source"
+                    failure_message = f"第 {page} 页获取失败：{exc}"
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.exception("unexpected crawl error")
+                    error_kind = "unexpected"
+                    failure_message = f"第 {page} 页出现未预期错误：{type(exc).__name__}: {exc}"
+                    break
+                pages_done += 1
+                last_has_more = bool(result.has_more)
+                page_items = result.items
+                raw_seen += len(result.items)
+                for dto in result.items:
+                    if len(raw_sample) < 5:
+                        raw_sample.append(dto)
+                if source.requires_network:
+                    page_items, dropped = filter_listings(page_items, monitor.get("filters"))
+                    if dropped:
+                        filtered_out += dropped
+                        examples = explain_filter_rejections(result.items, monitor.get("filters"), limit=2)
+                        ctx.log(
+                            "info",
+                            f"第 {page} 页按筛选规则过滤掉 {dropped} 条不相关结果"
+                            + ("；例如 " + "；".join(examples) if examples else ""),
+                        )
+                ctx.log(
+                    "info",
+                    f"第 {page} 页完成：解析 {len(result.items)} 条，"
+                    f"结果总数 {result.total if result.total is not None else '未知'}",
+                )
+                for dto in page_items:
+                    key = dto.platform_item_id
+                    if key and key not in collected:
+                        collected[key] = dto
+                if not last_has_more:
+                    break
+        except asyncio.CancelledError:
+            with self.db.session() as conn:
+                repository.finish_run(
+                    conn,
+                    run_id,
+                    status="failed",
+                    started=started,
+                    now=self.now(),
+                    message="服务停止或任务被取消，本次巡检中断",
+                    pages=pages_done,
+                    items_found=len(collected),
+                    details={"error_kind": "cancelled"},
+                )
+            self._current = None
+            raise
+
+        try:
+            finished_at = self.now()
+            items_list = list(collected.values())
+            complete = error_kind is None and not last_has_more
+
+            if error_kind is None and not items_list:
+                complete = False
+                filter_summary = describe_filters(monitor.get("filters"))
+                if raw_seen > 0 and filtered_out > 0:
+                    error_kind = "filtered"
+                    examples = explain_filter_rejections(raw_sample, monitor.get("filters"), limit=2)
+                    failure_message = (
+                        f"搜索到 {raw_seen} 条商品，但全部被筛选规则过滤（{filter_summary}）"
+                        + ("，例如 " + "；".join(examples) if examples else "")
+                        + "。请编辑监控项放宽筛选条件（尤其是价格区间与排除关键词）后重试"
+                    )
+                elif source.requires_network and filter_summary != "未设置筛选规则":
+                    error_kind = "filtered"
+                    failure_message = (
+                        f"闲鱼搜索没有返回任何商品（当前筛选条件：{filter_summary}）。"
+                        "可能是闲鱼原生筛选/排序条件过严、发布时间范围过窄或关键词无匹配结果；"
+                        "请编辑监控项放宽筛选条件后重试"
+                    )
+                else:
+                    error_kind = "empty"
+                    failure_message = "未获取到任何商品数据，为避免误判本次不更新挂牌状态"
+
+            if error_kind is None:
+                run_status = "success"
+            elif error_kind == "challenge":
+                run_status = "blocked"
+                minutes = max(1, int(settings.get("block_cooldown_minutes") or 45))
+                cooldown_until = finished_at + timedelta(minutes=minutes)
+            elif error_kind in ("empty", "filtered"):
+                run_status = "failed"
+            else:
+                run_status = "partial" if items_list else "failed"
+
+            applied: dict[str, int] | None = None
+            snapshot: dict[str, Any] | None = None
+            next_at = self.compute_next_crawl(monitor, settings, finished_at)
+
+            if error_kind == "challenge" and cooldown_until is not None:
+                next_at = self.compute_next_crawl(
+                    monitor,
+                    settings,
+                    finished_at,
+                    not_before=cooldown_until + timedelta(seconds=self.rng.uniform(60, 300)),
+                )
+                self.db.set_runtime_state("cooldown_until", to_iso(cooldown_until))
+            elif error_kind in ("empty", "unexpected"):
+                next_at = self.compute_next_crawl(
+                    monitor, settings, finished_at, extra_seconds=self.rng.uniform(120, 300)
+                )
+
+            should_apply = bool(items_list) and run_status in ("success", "partial", "blocked")
+            if should_apply:
+                with self.db.session() as conn:
+                    applied = repository.apply_crawl_results(
+                        conn,
+                        monitor,
+                        items_list,
+                        complete=complete,
+                        now=finished_at,
+                        estimated=not source.requires_network,
+                    )
+                    snapshot = repository.create_snapshot(
+                        conn,
+                        monitor,
+                        run_id=run_id,
+                        now=finished_at,
+                        new_count=applied["new_items"],
+                        sold_count=applied["ended_items"],
+                    )
+                    repository.update_crawl_schedule(
+                        conn,
+                        monitor_id,
+                        last_crawled_at=to_iso(finished_at),
+                        next_crawl_at=next_at,
+                    )
+            else:
+                with self.db.session() as conn:
+                    repository.update_crawl_schedule(
+                        conn,
+                        monitor_id,
+                        last_crawled_at=to_iso(finished_at),
+                        next_crawl_at=next_at,
+                    )
+                    # 其他监控若正在等待同一数据源，交由调度器按冷却窗口跳过；这里只需保留冷却时间。
+
+            applied_text = ""
+            if applied is not None and snapshot is not None:
+                applied_text = (
+                    f"新增 {applied['new_items']}，价格变动 {applied['price_changes']}，"
+                    f"下架/成交 {applied['ended_items']}，当前在售 {snapshot['active_count']}，"
+                    f"均价 {snapshot['avg_price'] if snapshot['avg_price'] is not None else '—'}，"
+                    f"最低价 {snapshot['min_price'] if snapshot['min_price'] is not None else '—'}"
+                )
+
+            if run_status == "success":
+                run_message = f"巡检完成：{applied_text}"
+            elif run_status == "blocked":
+                run_message = failure_message + ("；此前页面数据已保存" if should_apply else "；本次未写入行情数据")
+            elif run_status == "partial":
+                run_message = failure_message + "；此前页面数据已保存"
+            else:
+                run_message = failure_message
+                if error_kind == "empty" and pages_done > 0:
+                    run_message = failure_message
+
+            details: dict[str, Any] = {
+                "error_kind": error_kind,
+                "complete": complete,
+                "has_more": last_has_more,
+                "snapshot_id": snapshot["id"] if snapshot else None,
+                "raw_items": raw_seen,
+                "filtered_out": filtered_out,
+            }
+            if cooldown_until is not None:
+                details["cooldown_until"] = to_iso(cooldown_until)
+            if applied is not None:
+                details["applied"] = applied
+
+            with self.db.session() as conn:
+                repository.finish_run(
+                    conn,
+                    run_id,
+                    status=run_status,
+                    started=started,
+                    now=finished_at,
+                    message=run_message,
+                    pages=pages_done,
+                    items_found=len(items_list),
+                    new_items=applied["new_items"] if applied else 0,
+                    price_changes=applied["price_changes"] if applied else 0,
+                    ended_items=applied["ended_items"] if applied else 0,
+                    details=details,
+                )
+
+            if run_status == "blocked":
+                self._log(
+                    run_id,
+                    monitor_id,
+                    "warn",
+                    f"{failure_message}。已停止访问并冷却至 {to_iso(cooldown_until)}；不会尝试绕过验证，"
+                    "请人工打开闲鱼确认账号状态，或稍后更新 Cookie。",
+                )
+                if source.requires_network:
+                    await source.close()
+                self.db.set_runtime_state("requests_since_break", 0)
+            elif run_status == "failed":
+                self._log(run_id, monitor_id, "error", f"巡检失败：{run_message}")
+            else:
+                if applied_text:
+                    self._log(run_id, monitor_id, "info", applied_text)
+                self._log(run_id, monitor_id, "info", f"巡检结束：{run_message}，下次计划 {next_at}")
+
+            if source.requires_network:
+                lo = float(settings.get("min_delay_seconds") or 3.0)
+                hi = max(lo, float(settings.get("max_delay_seconds") or lo))
+                self._next_allowed_at = add_seconds(finished_at, self.rng.uniform(lo, hi))
+
+            with self.db.session() as conn:
+                run = repository.get_run(conn, run_id)
+            assert run is not None
+            return run
+        finally:
+            self._current = None
+
+    # ---------------------------------------------------------------- probe
+    async def probe_xianyu(self, cookie: str | None = None) -> dict[str, Any]:
+        if cookie is None:
+            settings = load_crawler_settings(self.db)
+            cookie = effective_cookie(settings, self.app_settings)
+        source = self.sources.get("xianyu")
+        if source is None or not hasattr(source, "probe"):
+            return {"ok": False, "stage": "unavailable", "message": "当前未启用闲鱼数据源"}
+        assert isinstance(source, XianyuSource)
+        now = self.now()
+        cooldown = self._cooldown_until()
+        if cooldown is not None and cooldown > now:
+            remaining = int((cooldown - now).total_seconds())
+            return {
+                "ok": False,
+                "stage": "cooldown",
+                "message": f"平台风控冷却中，还需等待 {_fmt_duration(remaining)}，期间不发起探测请求",
+            }
+        return await source.probe(cookie)

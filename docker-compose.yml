@@ -1,0 +1,23 @@
+services:
+  xianyu-radar:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: xianyu-radar:1.0.6
+    container_name: xianyu-radar
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      XY_DATA_DIR: /data
+      XY_HOST: 0.0.0.0
+      XY_PORT: "8000"
+      XY_DEMO_SEED: "1"
+      TZ: Asia/Shanghai
+      # 也可以在网页「设置」中保存 Cookie；这里适合无人值守部署
+      # XY_XIANYU_COOKIE: "t=xxxx; _m_h5_tk=xxxx_xxxx; ..."
+    volumes:
+      - xianyu-radar-data:/data
+
+volumes:
+  xianyu-radar-data:

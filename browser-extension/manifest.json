@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "闲鱼行情雷达 · Cookie 导入助手",
+  "short_name": "行情雷达助手",
+  "version": "1.0.0",
+  "description": "一键把当前浏览器中已登录的闲鱼 Cookie 导入本机「闲鱼行情雷达」（仅发送到 127.0.0.1 / localhost）。",
+  "permissions": ["cookies", "storage"],
+  "host_permissions": ["https://*.goofish.com/*", "http://127.0.0.1/*", "http://localhost/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "导入闲鱼 Cookie 到行情雷达",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://127.0.0.1/*", "http://localhost/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
