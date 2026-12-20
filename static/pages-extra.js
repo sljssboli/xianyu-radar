@@ -485,6 +485,25 @@
     var c = settings.crawler || {};
     var defaults = settings.defaults || {};
     var appInfo = settings.app || {};
+    var ai = settings.ai || {};
+    var AI_PROVIDER_PRESETS = {
+      openai: { label: 'OpenAI', base_url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+      deepseek: { label: 'DeepSeek', base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+      qwen: { label: '通义千问（DashScope 兼容模式）', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+      kimi: { label: 'Kimi（月之暗面）', base_url: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
+      zhipu: { label: '智谱 GLM', base_url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
+      ollama: { label: 'Ollama（本地模型）', base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b' },
+      custom: { label: '自定义 OpenAI 兼容接口', base_url: '', model: '' }
+    };
+    var aiProviderId = ai.provider && AI_PROVIDER_PRESETS[ai.provider] ? ai.provider : 'custom';
+    var aiProviderOptions = Object.keys(AI_PROVIDER_PRESETS).map(function (id) {
+      return '<option value="' + id + '"' + (aiProviderId === id ? ' selected' : '') + '>' + esc(AI_PROVIDER_PRESETS[id].label) + '</option>';
+    }).join('');
+    function aiKeyHint(info) {
+      if (info.api_key_source === 'settings') return 'API Key 来源：设置页保存（长度 ' + fmtInt(info.api_key_length || 0) + ' 字符）。留空保存表示保持不变。';
+      if (info.api_key_source === 'env') return 'API Key 来源：环境变量 XY_AI_API_KEY；在此填写后会优先使用设置页保存的值。';
+      return '尚未配置 API Key；使用云端服务时通常必须填写，本地 Ollama 可留空。';
+    }
 
     var urlsHtml = (sys.urls || []).map(function (u) {
       var tag = '局域网';
@@ -538,6 +557,34 @@
           '</div>' +
           '<div id="ext-hint" class="card-sub"></div>' +
           '<div id="probe-result" class="mt-12"></div>' +
+        '</section>' +
+
+        // --------------------------------------------------- AI model settings
+        '<section class="card span-2">' +
+          '<div class="card-head"><div><div class="card-title">' + icon('ai') + 'AI 模型（规则助手）</div>' +
+            '<div class="card-sub">在闲鱼监控详情页点击「AI 规则助手」，让模型审查在售挂牌并建议追加排除关键词、必含关键词或价格规则</div></div>' +
+            '<span class="badge ' + (ai.ready ? 'good' : (ai.enabled ? 'warn' : 'muted')) + '">' + (ai.ready ? '已启用' : (ai.enabled ? '配置待完善' : '未启用')) + '</span></div>' +
+          '<div class="notice orange mb-12">' + icon('shield') + '<div><strong>隐私与调用说明：</strong>只有在你手动点击「AI 规则助手 / AI 审查」时才会调用下方配置的接口，并发送当前监控项名称、关键词、现有筛选规则及在售挂牌标题与价格；巡检过程不会自动调用 AI。使用第三方模型即表示相关文本会发送到该服务，请确认其隐私政策并妥善保管 API Key。API Key 仅保存在本机 SQLite，不会回显。</div></div>' +
+          '<div class="form-grid">' +
+            '<div class="field full"><label class="switch"><input type="checkbox" id="set-ai-enabled"' + (ai.enabled ? ' checked' : '') + '><span class="switch-track"></span><span>启用 AI 规则助手</span></label>' +
+              '<span class="hint">启用并配置模型后，闲鱼数据源的监控详情页会显示「AI 规则助手 / AI 审查」按钮；可随时关闭。</span></div>' +
+            '<div class="field"><label for="set-ai-provider">服务商预设</label><select class="select" id="set-ai-provider">' + aiProviderOptions + '</select>' +
+              '<span class="hint">选择预设会自动填入兼容接口地址与推荐模型，仍可手动修改。</span></div>' +
+            '<div class="field"><label for="set-ai-model">模型名称</label><input class="input" id="set-ai-model" maxlength="120" placeholder="例如：gpt-4o-mini / deepseek-chat / qwen-plus" value="' + esc(ai.model || '') + '"></div>' +
+            '<div class="field full"><label for="set-ai-base">OpenAI 兼容接口 Base URL</label><input class="input" id="set-ai-base" maxlength="500" placeholder="例如：https://api.openai.com/v1" value="' + esc(ai.base_url || '') + '">' +
+              '<span class="hint">支持 OpenAI、DeepSeek、通义千问兼容模式、Kimi、智谱 GLM、Ollama 等提供 /chat/completions 的服务；系统会自动拼接 /chat/completions。</span></div>' +
+            '<div class="field full"><label for="set-ai-key">API Key</label><input class="input sm" id="set-ai-key" type="password" autocomplete="new-password" placeholder="' + (ai.api_key_set ? '已配置，留空表示保持不变' : '例如 sk-...（本地 Ollama 可留空）') + '">' +
+              '<span class="hint">' + aiKeyHint(ai) + '</span></div>' +
+            '<div class="field"><label for="set-ai-timeout">请求超时</label><div class="input-suffix"><input class="input" id="set-ai-timeout" type="number" min="5" max="180" step="1" value="' + esc(ai.timeout_seconds || 60) + '"><span>秒</span></div><span class="hint">5 ~ 180 秒。</span></div>' +
+            '<div class="field"><label for="set-ai-max">每次审查最多发送</label><div class="input-suffix"><input class="input" id="set-ai-max" type="number" min="10" max="200" step="10" value="' + esc(ai.max_listings || 80) + '"><span>条</span></div><span class="hint">10 ~ 200 条；超出时取最近新增的在售挂牌。</span></div>' +
+            '<div class="field full"><div class="notice bad" id="ai-settings-error" style="display:none"></div><div id="ai-test-result"></div></div>' +
+          '</div>' +
+          '<div class="form-actions">' +
+            '<button type="button" class="btn primary" id="save-ai-btn">' + icon('check') + '<span>保存 AI 设置</span></button>' +
+            '<button type="button" class="btn ghost" id="test-ai-btn">' + icon('bolt') + '<span>测试连接</span></button>' +
+            (ai.api_key_set ? '<button type="button" class="btn danger" id="clear-ai-key-btn">' + icon('trash') + '<span>清除 API Key</span></button>' : '') +
+            '<span class="card-sub">' + (ai.api_key_source === 'env' ? '当前 API Key 来自环境变量 XY_AI_API_KEY。' : '可先点「测试连接」验证接口与模型，再保存。') + '</span>' +
+          '</div>' +
         '</section>' +
 
         // --------------------------------------------------- crawler params
@@ -746,6 +793,137 @@
         extHint.innerHTML = '当前不是通过本机地址访问：浏览器一键导入请在运行本服务的电脑上打开 <code>http://127.0.0.1:' + esc(location.port || '8000') + '</code> 操作；当前页面仍可手动粘贴 Cookie / cURL。';
       }
     }
+
+    // ---------------------------------------------------- AI form ops
+    var aiProviderEl = ctx.root.querySelector('#set-ai-provider');
+    if (aiProviderEl) {
+      aiProviderEl.addEventListener('change', function () {
+        var preset = AI_PROVIDER_PRESETS[aiProviderEl.value];
+        if (preset && preset.base_url) {
+          ctx.root.querySelector('#set-ai-base').value = preset.base_url;
+          ctx.root.querySelector('#set-ai-model').value = preset.model;
+          showAiFormError('');
+        }
+      });
+    }
+    function showAiFormError(msg) {
+      var box = ctx.root.querySelector('#ai-settings-error');
+      if (!box) return;
+      if (!msg) { box.style.display = 'none'; box.innerHTML = ''; return; }
+      box.style.display = '';
+      box.innerHTML = icon('alert') + '<div>' + esc(msg) + '</div>';
+    }
+    function showAiTestResult(html) {
+      var box = ctx.root.querySelector('#ai-test-result');
+      if (box) box.innerHTML = html || '';
+    }
+    function readAiForm() {
+      var root = ctx.root;
+      function val(id) { var el = root.querySelector('#' + id); return el ? String(el.value || '').trim() : ''; }
+      var timeout = Number(val('set-ai-timeout'));
+      var maxListings = Number(val('set-ai-max'));
+      var baseUrl = val('set-ai-base').replace(/\/+$/, '');
+      if (!isFinite(timeout) || timeout < 5 || timeout > 180) throw new Error('AI 请求超时需在 5 ~ 180 秒之间');
+      if (!isFinite(maxListings) || maxListings < 10 || maxListings > 200) throw new Error('每次审查最多发送挂牌数需在 10 ~ 200 条之间');
+      if (baseUrl && !/^https?:\/\//i.test(baseUrl)) throw new Error('AI 接口地址需以 http:// 或 https:// 开头');
+      var payload = {
+        enabled: !!(root.querySelector('#set-ai-enabled') && root.querySelector('#set-ai-enabled').checked),
+        provider: val('set-ai-provider') || 'custom',
+        base_url: baseUrl,
+        model: val('set-ai-model'),
+        timeout_seconds: Math.round(timeout),
+        max_listings: Math.round(maxListings)
+      };
+      var keyInput = root.querySelector('#set-ai-key');
+      var apiKey = keyInput ? String(keyInput.value || '').trim() : '';
+      return { payload: payload, apiKey: apiKey };
+    }
+
+    var saveAiBtn = ctx.root.querySelector('#save-ai-btn');
+    if (saveAiBtn) saveAiBtn.addEventListener('click', async function () {
+      if (saveAiBtn.disabled) return;
+      showAiFormError('');
+      showAiTestResult('');
+      var form;
+      try {
+        form = readAiForm();
+      } catch (err) {
+        showAiFormError(err.message || String(err));
+        return;
+      }
+      if (form.payload.enabled && (!form.payload.base_url || !form.payload.model)) {
+        showAiFormError('启用 AI 规则助手前请填写接口地址与模型名称');
+        return;
+      }
+      var payload = Object.assign({}, form.payload);
+      if (form.apiKey) payload.api_key = form.apiKey;
+      var orig = saveAiBtn.innerHTML;
+      saveAiBtn.disabled = true;
+      saveAiBtn.innerHTML = '<span class="spinner"></span><span>保存中…</span>';
+      try {
+        await Radar.api.saveAISettings(payload);
+        Radar.toast('AI 模型设置已保存', 'success', 2400);
+        await Radar.refreshRoute({ scroll: false });
+      } catch (err) {
+        showAiFormError(err.message || '保存失败');
+        saveAiBtn.disabled = false;
+        saveAiBtn.innerHTML = orig;
+      }
+    });
+
+    var testAiBtn = ctx.root.querySelector('#test-ai-btn');
+    if (testAiBtn) testAiBtn.addEventListener('click', async function () {
+      if (testAiBtn.disabled) return;
+      showAiFormError('');
+      showAiTestResult('');
+      var form;
+      try {
+        form = readAiForm();
+      } catch (err) {
+        showAiFormError(err.message || String(err));
+        return;
+      }
+      if (!form.payload.base_url || !form.payload.model) {
+        showAiFormError('请先填写 AI 接口地址与模型名称再测试连接');
+        return;
+      }
+      var body = { provider: form.payload.provider, base_url: form.payload.base_url, model: form.payload.model };
+      if (form.apiKey) body.api_key = form.apiKey;
+      var orig = testAiBtn.innerHTML;
+      testAiBtn.disabled = true;
+      testAiBtn.innerHTML = '<span class="spinner"></span><span>测试中…</span>';
+      try {
+        var res = await Radar.api.testAISettings(body);
+        if (!ctx.alive()) return;
+        showAiTestResult('<div class="notice good">' + icon('check') + '<div><strong>' + esc(res.message || '连接成功') +
+          '</strong>（' + fmtInt(res.elapsed_ms || 0) + ' ms）· 模型 <code>' + esc(res.model || '') + '</code>' +
+          (res.reply ? ' · 响应：<code>' + esc(res.reply) + '</code>' : '') + '</div></div>');
+      } catch (err) {
+        if (!ctx.alive()) return;
+        showAiTestResult('<div class="notice bad">' + icon('alert') + '<div><strong>连接失败：</strong>' + esc(err.message || '请检查接口地址、模型与 API Key') + '</div></div>');
+      } finally {
+        testAiBtn.disabled = false;
+        testAiBtn.innerHTML = orig;
+      }
+    });
+
+    var clearAiKeyBtn = ctx.root.querySelector('#clear-ai-key-btn');
+    if (clearAiKeyBtn) clearAiKeyBtn.addEventListener('click', async function () {
+      var ok = await Radar.confirm({
+        title: '清除 AI API Key',
+        message: '确定清除已保存的 AI API Key 吗？清除后需要重新填写才能调用云端模型。',
+        confirmText: '清除',
+        danger: true
+      });
+      if (!ok) return;
+      try {
+        await Radar.api.saveAISettings({ clear_api_key: true });
+        Radar.toast('已清除 AI API Key', 'success', 2200);
+        await Radar.refreshRoute({ scroll: false });
+      } catch (err) {
+        showAiFormError(err.message || '清除失败');
+      }
+    });
 
     // ---------------------------------------------------- crawler form ops
     function readCrawlerForm() {

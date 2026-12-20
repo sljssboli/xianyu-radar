@@ -75,7 +75,8 @@
   };
 
   // ----------------------------------------------------------- listing row
-  components.listingRow = function (item) {
+  components.listingRow = function (item, opts) {
+    opts = opts || {};
     var isActive = item.status === 'active';
     var isDemo = item.monitor_source === 'demo';
     var price = isActive ? item.price : (item.ended_price !== null && item.ended_price !== undefined ? item.ended_price : item.price);
@@ -107,7 +108,10 @@
       ? '<a class="lr-title" href="' + esc(item.item_url) + '" target="_blank" rel="noopener noreferrer">' + esc(item.title) + '</a>'
       : '<div class="lr-title">' + esc(item.title) + '</div>';
     return '' +
-      '<div class="listing-row" data-listing-id="' + item.id + '">' +
+      '<div class="listing-row' + (opts.selected ? ' selected' : '') + '" data-listing-id="' + item.id + '">' +
+        (opts.selectable
+          ? '<label class="lr-select-wrap" title="勾选后参与 AI 规则审查"><input type="checkbox" class="lr-select" data-id="' + item.id + '"' + (opts.selected ? ' checked' : '') + ' aria-label="参与 AI 规则审查"></label>'
+          : '') +
         '<div class="lr-main">' +
           titleHtml +
           '<div class="lr-meta">' + metaHtml + '</div>' +
@@ -378,7 +382,7 @@
                 return '<label class="check-chip"><input type="checkbox" name="mf-quick" value="' + f[0] + '"' + (quickSelected.indexOf(f[0]) >= 0 ? ' checked' : '') + '><span>' + esc(f[1]) + '</span></label>';
               }).join('') +
             '</div><span class="hint">直接随搜索请求发给闲鱼（quickFilter），对应网页版的 个人闲置 / 验货宝 / 验号担保 / 包邮 / 超赞鱼小铺 / 全新 / 严选 / 转卖；可多选，条件过严可能搜不到商品。</span></div>' +
-            '<div class="field full"><label for="mf-exclude">排除关键词（本地过滤）</label><input class="input sm" id="mf-exclude" placeholder="用逗号分隔，如：求购, 坏, 配件, 8G, DDR4" value="' + esc((filters.exclude_keywords || []).join(', ')) + '"><span class="hint">标题包含任意一个词就丢弃，例如排除「求购」「坏」「8G」。</span></div>' +
+            '<div class="field full"><label for="mf-exclude">排除关键词（本地过滤）</label><input class="input sm" id="mf-exclude" placeholder="用逗号分隔，如：求购, 坏, 配件, 8G, DDR4" value="' + esc((filters.exclude_keywords || []).join(', ')) + '"><span class="hint">标题包含任意一个词就丢弃，例如排除「求购」「坏」「8G」。' + (source === 'xianyu' ? ' 保存后可在监控详情页用「AI 规则助手」审查挂牌并追加规则。' : '') + '</span></div>' +
             '<div class="field full"><label for="mf-require">必须包含的关键词（可选，本地过滤）</label><input class="input sm" id="mf-require" placeholder="用逗号分隔，如：DDR5, 16G" value="' + esc((filters.required_keywords || []).join(', ')) + '"><span class="hint">标题必须包含其中至少一个词，留空表示不限制。</span></div>' +
           '</div>' +
         '</details>' +
@@ -427,6 +431,200 @@
       notes: val('mf-notes')
     };
   }
+
+  // ----------------------------------------------------------- AI rule helper
+  function mergeKeywords(existing, additions) {
+    var out = Array.isArray(existing) ? existing.slice() : [];
+    var seen = {};
+    out.forEach(function (item) {
+      var text = String(item || '').trim();
+      if (text) seen[text.toLowerCase()] = true;
+    });
+    (additions || []).forEach(function (item) {
+      var text = String(item || '').trim();
+      if (!text) return;
+      var key = text.toLowerCase();
+      if (seen[key]) return;
+      seen[key] = true;
+      out.push(text);
+    });
+    return out;
+  }
+
+  function sameKeywordList(a, b) {
+    var left = (a || []).map(function (x) { return String(x || '').trim().toLowerCase(); }).filter(Boolean);
+    var right = (b || []).map(function (x) { return String(x || '').trim().toLowerCase(); }).filter(Boolean);
+    if (left.length !== right.length) return false;
+    for (var i = 0; i < left.length; i++) if (left[i] !== right[i]) return false;
+    return true;
+  }
+
+  Radar.openAiRuleAssistant = async function (monitorId, opts) {
+    opts = opts || {};
+    var selectedIds = Array.isArray(opts.listingIds) ? opts.listingIds.slice() : [];
+    var loadingText = selectedIds.length
+      ? '正在调用 AI 模型审查已勾选的 ' + selectedIds.length + ' 条挂牌…'
+      : '正在调用 AI 模型审查在售挂牌标题…';
+    var dialog = Radar.openModal({
+      title: 'AI 规则助手 · 审查挂牌并建议筛选规则',
+      size: 'wide',
+      body: '<div class="page-loading"><span class="spinner"></span><div>' + esc(loadingText) + '<br><span class="card-sub">通常需要 10~60 秒，请稍候</span></div></div>',
+      footer: '<button type="button" class="btn ghost" data-modal-close>取消</button>'
+    });
+    function bodyEl() { return dialog.querySelector('.modal-body'); }
+    function footEl() { return dialog.querySelector('.modal-foot'); }
+    function showError(title, message, actionId, actionLabel, actionHandler) {
+      var box = bodyEl();
+      box.innerHTML = '<div class="notice bad">' + icon('alert') +
+        '<div><strong>' + esc(title) + '</strong><div style="margin-top:4px">' + esc(message) + '</div></div></div>' +
+        (actionId ? '<div class="form-actions"><button type="button" class="btn primary" id="' + actionId + '">' + icon('refresh') + '<span>' + esc(actionLabel) + '</span></button></div>' : '');
+      if (actionId) {
+        var btn = box.querySelector('#' + actionId);
+        if (btn) btn.addEventListener('click', actionHandler);
+      }
+    }
+    var res;
+    try {
+      res = await Radar.api.aiSuggest(monitorId, selectedIds);
+    } catch (err) {
+      if (!dialog.isConnected) return;
+      if (err.code === 'ai_not_configured') {
+        showError('尚未启用 AI 模型', err.message || '请先到「设置 → AI 模型」填写接口地址、模型并启用。', 'ai-go-settings', '前往设置 AI 模型', function () {
+          Radar.closeModal();
+          location.hash = '#/settings';
+        });
+      } else {
+        showError('AI 审查失败', err.message || '请稍后重试', 'ai-retry', '重试', function () {
+          Radar.openAiRuleAssistant(monitorId, opts);
+        });
+      }
+      return;
+    }
+    if (!dialog.isConnected) return;
+
+    var current = res.current_filters || {};
+    var suggested = res.suggested_filters || {};
+    var merged = res.merged_filters || {};
+    var preview = res.preview || {};
+    var flagged = res.flagged_listings || [];
+    var notes = res.notes || [];
+    var excludeText = (suggested.exclude_keywords || []).join(', ');
+    var requireText = (suggested.required_keywords || []).join(', ');
+    var minVal = merged.min_price !== null && merged.min_price !== undefined ? merged.min_price : '';
+    var maxVal = merged.max_price !== null && merged.max_price !== undefined ? merged.max_price : '';
+
+    function flaggedHtml() {
+      if (!flagged.length) return '';
+      return '<div class="card-sub" style="margin:14px 0 6px;font-weight:650;color:var(--text)">AI 标记的疑似无关挂牌（' + flagged.length + '）</div>' +
+        '<div style="display:flex;flex-direction:column;gap:6px">' + flagged.slice(0, 8).map(function (item) {
+          return '<div class="notice" style="padding:8px 10px;background:var(--surface-3);color:var(--text-2)">' + icon('tag', 'xs') +
+            '<div><div style="font-weight:600;color:var(--text)">' + esc(item.title) + ' <span style="color:var(--accent)">' + fmtMoney(item.price) + '</span></div>' +
+            '<div class="card-sub">' + esc(item.reason || '') + '</div></div></div>';
+        }).join('') + '</div>';
+    }
+
+    function previewHtml() {
+      var examples = preview.removed_examples || [];
+      var count = Number(preview.would_remove || 0);
+      if (!count && !examples.length) {
+        return '<div class="notice mt-12">' + icon('info') + '<div>按 AI 建议的规则，当前在售挂牌中暂时没有会被移除的商品。</div></div>';
+      }
+      return '<div class="notice orange mt-12">' + icon('filter') + '<div><strong>按 AI 建议的规则，当前在售 ' + fmtInt(res.active_total || 0) + ' 条中将移除 ' + fmtInt(count) + ' 条：</strong>' +
+        (examples.length ? '<div style="margin-top:6px;display:flex;flex-direction:column;gap:4px">' + examples.map(function (item) {
+          return '<div>' + esc(item.title) + ' <span style="font-weight:650">' + fmtMoney(item.price) + '</span> <span class="card-sub">（' + esc(item.reason) + '）</span></div>';
+        }).join('') + '</div>' : '') +
+        '<div class="card-sub" style="margin-top:6px">预览基于 AI 的原始建议；手动修改下方输入框后，实际移除数量以应用结果为准。</div></div></div>';
+    }
+
+    bodyEl().innerHTML =
+      '<div class="notice good">' + icon('ai') + '<div><strong>AI 审查完成</strong> · 模型 <code>' + esc(res.model || '—') + '</code> · 已审查 ' +
+        fmtInt(res.analyzed_count || 0) + ' 条' + (res.selection_mode ? '所选' : '在售') + '挂牌' +
+        (res.active_total ? '（当前在售共 ' + fmtInt(res.active_total) + ' 条）' : '') +
+        (res.summary ? '<div style="margin-top:4px">' + esc(res.summary) + '</div>' : '') + '</div></div>' +
+      '<div class="form-grid" style="margin-top:12px">' +
+        '<div class="field full"><label for="ai-exclude">追加排除关键词（逗号分隔）</label>' +
+          '<input class="input sm" id="ai-exclude" placeholder="例如：求购, 维修, 散热" value="' + esc(excludeText) + '">' +
+          '<span class="hint">在现有排除词后追加；标题包含任意一个词就丢弃。</span></div>' +
+        '<div class="field full"><label for="ai-require">追加必含关键词（可选，逗号分隔）</label>' +
+          '<input class="input sm" id="ai-require" placeholder="留空表示不限制" value="' + esc(requireText) + '">' +
+          '<span class="hint">标题必须包含其中至少一个词，否则丢弃；仅在需要收紧品类时使用。</span></div>' +
+        '<div class="field"><label for="ai-min">最低价（元）</label><input class="input sm" id="ai-min" type="number" min="0" step="0.01" placeholder="不限" value="' + esc(minVal) + '"><span class="hint">留空或与当前一致表示不改动。</span></div>' +
+        '<div class="field"><label for="ai-max">最高价（元）</label><input class="input sm" id="ai-max" type="number" min="0" step="0.01" placeholder="不限" value="' + esc(maxVal) + '"><span class="hint">留空或与当前一致表示不改动。</span></div>' +
+        (notes.length ? '<div class="field full"><div class="notice">' + icon('info') + '<div>' + notes.map(function (n) { return '<div>· ' + esc(n) + '</div>'; }).join('') + '</div></div></div>' : '') +
+        '<div class="field full"><div class="notice bad" id="ai-apply-error" style="display:none"></div></div>' +
+      '</div>' +
+      flaggedHtml() +
+      previewHtml() +
+      '<div class="card-sub" style="margin-top:12px">应用后会把上述规则追加到监控项并立即清理不符合新规则的在售挂牌；AI 仅在点击按钮时调用，不会在巡检时自动请求。</div>';
+
+    footEl().innerHTML =
+      '<button type="button" class="btn ghost" data-modal-close>取消</button>' +
+      '<button type="button" class="btn primary" id="ai-apply-btn">' + icon('check') + '<span>追加规则并应用</span></button>';
+
+    var applyBtn = dialog.querySelector('#ai-apply-btn');
+    applyBtn.addEventListener('click', async function () {
+      if (applyBtn.disabled) return;
+      var errorBox = dialog.querySelector('#ai-apply-error');
+      errorBox.style.display = 'none';
+      function val(id) { var el = dialog.querySelector('#' + id); return el ? String(el.value || '').trim() : ''; }
+      function priceOrNull(id) {
+        var text = val(id);
+        if (text === '') return null;
+        var number = Number(text);
+        if (!isFinite(number) || number < 0) throw new Error('价格需为不小于 0 的数字');
+        return Math.round(number * 100) / 100;
+      }
+      var minPrice, maxPrice;
+      try {
+        minPrice = priceOrNull('ai-min');
+        maxPrice = priceOrNull('ai-max');
+      } catch (err) {
+        errorBox.style.display = '';
+        errorBox.innerHTML = icon('alert') + '<div>' + esc(err.message || String(err)) + '</div>';
+        return;
+      }
+      var currentMin = current.min_price !== null && current.min_price !== undefined ? Number(current.min_price) : null;
+      var currentMax = current.max_price !== null && current.max_price !== undefined ? Number(current.max_price) : null;
+      var nextMin = minPrice === null ? currentMin : minPrice;
+      var nextMax = maxPrice === null ? currentMax : maxPrice;
+      if (nextMin !== null && nextMax !== null && nextMin > nextMax) {
+        errorBox.style.display = '';
+        errorBox.innerHTML = icon('alert') + '<div>最低价不能高于最高价</div>';
+        return;
+      }
+      var filters = {
+        required_keywords: mergeKeywords(current.required_keywords, splitKeywords(val('ai-require'))),
+        exclude_keywords: mergeKeywords(current.exclude_keywords, splitKeywords(val('ai-exclude'))),
+        min_price: nextMin,
+        max_price: nextMax,
+        xianyu_sort: current.xianyu_sort || '',
+        xianyu_quick_filters: Array.isArray(current.xianyu_quick_filters) ? current.xianyu_quick_filters : []
+      };
+      var changed = !sameKeywordList(filters.required_keywords, current.required_keywords) ||
+        !sameKeywordList(filters.exclude_keywords, current.exclude_keywords) ||
+        nextMin !== currentMin || nextMax !== currentMax;
+      if (!changed) {
+        Radar.toast('没有新增或修改任何筛选规则', 'info', 2600);
+        return;
+      }
+      var original = applyBtn.innerHTML;
+      applyBtn.disabled = true;
+      applyBtn.innerHTML = '<span class="spinner"></span><span>应用中…</span>';
+      try {
+        var result = await Radar.api.updateMonitor(monitorId, { filters: filters });
+        Radar.closeModal();
+        var pruned = result && result.filtered_pruned ? Number(result.filtered_pruned) : 0;
+        Radar.toast('已追加筛选规则并保存' + (pruned ? '，清理了 ' + pruned + ' 条不符合新规则的挂牌' : ''), 'success', 3800);
+        if (opts.onApplied) await opts.onApplied(result);
+        else await Radar.refreshRoute({ scroll: false });
+      } catch (err) {
+        applyBtn.disabled = false;
+        applyBtn.innerHTML = original;
+        errorBox.style.display = '';
+        errorBox.innerHTML = icon('alert') + '<div>' + esc(err.message || '应用失败') + '</div>';
+      }
+    });
+  };
 
   Radar.openMonitorEditor = async function (monitorId) {
     var monitor = null;

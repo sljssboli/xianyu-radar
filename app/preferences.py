@@ -6,6 +6,17 @@ from .config import AppSettings
 from .db import Database
 
 CRAWLER_KEY = "crawler"
+AI_KEY = "ai"
+
+DEFAULT_AI_SETTINGS: dict[str, Any] = {
+    "enabled": False,
+    "provider": "openai",
+    "base_url": "https://api.openai.com/v1",
+    "model": "gpt-4o-mini",
+    "api_key": "",
+    "timeout_seconds": 60,
+    "max_listings": 80,
+}
 
 DEFAULT_CRAWLER_SETTINGS: dict[str, Any] = {
     "default_source": "demo",
@@ -63,3 +74,63 @@ def public_crawler_settings(crawler_settings: dict[str, Any], app_settings: AppS
     result["cookie_source"] = "settings" if stored_cookie else ("env" if cookie else "none")
     result["cookie_length"] = len(cookie)
     return result
+
+
+def load_ai_settings(db: Database) -> dict[str, Any]:
+    stored = db.get_setting(AI_KEY, {})
+    merged = dict(DEFAULT_AI_SETTINGS)
+    if isinstance(stored, dict):
+        for key, value in stored.items():
+            if key in merged:
+                merged[key] = value
+    return merged
+
+
+def save_ai_settings(db: Database, patch: dict[str, Any]) -> dict[str, Any]:
+    current = load_ai_settings(db)
+    for key, value in patch.items():
+        if key in DEFAULT_AI_SETTINGS:
+            current[key] = value
+    db.set_setting(AI_KEY, current)
+    return current
+
+
+def effective_ai_config(db: Database, app_settings: AppSettings) -> dict[str, Any]:
+    stored_raw = db.get_setting(AI_KEY, {})
+    stored = stored_raw if isinstance(stored_raw, dict) else {}
+    config = load_ai_settings(db)
+    if app_settings.ai_enabled:
+        config["enabled"] = True
+    for key, env_value in (
+        ("api_key", app_settings.ai_api_key),
+        ("base_url", app_settings.ai_base_url),
+        ("model", app_settings.ai_model),
+    ):
+        if env_value and not str(stored.get(key) or "").strip():
+            config[key] = env_value
+    return config
+
+
+def public_ai_settings(db: Database, app_settings: AppSettings) -> dict[str, Any]:
+    stored_raw = db.get_setting(AI_KEY, {})
+    stored = stored_raw if isinstance(stored_raw, dict) else {}
+    config = effective_ai_config(db, app_settings)
+    result = {k: v for k, v in config.items() if k != "api_key"}
+    key = str(config.get("api_key") or "").strip()
+    result["api_key_set"] = bool(key)
+    result["api_key_source"] = "settings" if str(stored.get("api_key") or "").strip() else ("env" if key else "none")
+    result["api_key_length"] = len(key)
+    result["ready"] = bool(
+        config.get("enabled")
+        and str(config.get("base_url") or "").strip()
+        and str(config.get("model") or "").strip()
+    )
+    return result
+
+
+def ai_config_ready(config: dict[str, Any]) -> bool:
+    return bool(
+        config.get("enabled")
+        and str(config.get("base_url") or "").strip()
+        and str(config.get("model") or "").strip()
+    )

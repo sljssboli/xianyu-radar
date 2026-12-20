@@ -18,14 +18,21 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import repository
+from .ai import AIError, merge_filters, preview_filter_removals, suggest_rule_suggestions, test_ai_connection
 from .config import APP_NAME, APP_SUBTITLE, VERSION, AppSettings, browser_extension_dir, get_settings
 from .cookies import CookieParseError, is_loopback_host, normalize_cookie_input
-from .crawler import CrawlerEngine, CrawlerError
+from .crawler import CrawlerEngine, CrawlerError, prune_filtered_listings
 from .db import Database
 from .preferences import (
+    DEFAULT_AI_SETTINGS,
     DEFAULT_CRAWLER_SETTINGS,
+    ai_config_ready,
+    effective_ai_config,
+    load_ai_settings,
     load_crawler_settings,
+    public_ai_settings,
     public_crawler_settings,
+    save_ai_settings,
     save_crawler_settings,
 )
 from .seed import reset_demo_data, seed_demo
@@ -147,6 +154,48 @@ class TestSourceBody(BaseModel):
 class CookieImportBody(BaseModel):
     text: str = Field(min_length=1, max_length=40000)
     source: str = Field(default="import", max_length=40)
+
+
+class AISettingsUpdate(BaseModel):
+    enabled: bool | None = None
+    provider: str | None = Field(default=None, max_length=40)
+    base_url: str | None = Field(default=None, max_length=500)
+    model: str | None = Field(default=None, max_length=120)
+    api_key: str | None = Field(default=None, max_length=400)
+    clear_api_key: bool = False
+    timeout_seconds: int | None = Field(default=None, ge=5, le=180)
+    max_listings: int | None = Field(default=None, ge=10, le=200)
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip().rstrip("/")
+        if text and not re.match(r"^https?://", text, re.IGNORECASE):
+            raise ValueError("AI 接口地址需以 http:// 或 https:// 开头")
+        return text
+
+
+class AITestBody(BaseModel):
+    provider: str | None = Field(default=None, max_length=40)
+    base_url: str | None = Field(default=None, max_length=500)
+    model: str | None = Field(default=None, max_length=120)
+    api_key: str | None = Field(default=None, max_length=400)
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip().rstrip("/")
+        if text and not re.match(r"^https?://", text, re.IGNORECASE):
+            raise ValueError("AI 接口地址需以 http:// 或 https:// 开头")
+        return text
+
+
+class AISuggestBody(BaseModel):
+    listing_ids: list[int] = Field(default_factory=list, max_length=200)
 
 
 class CrawlerSettingsUpdate(BaseModel):
@@ -331,11 +380,18 @@ def create_app(
     database = db or Database(settings.data_dir / "xianyu_radar.db")
     database.init_schema()
 
+    crawler = engine or CrawlerEngine(database, settings)
+    cleaned = 0
     with database.session() as conn:
         recovered = repository.recover_running_runs(conn, _now())
+        for monitor in repository.list_monitors(conn):
+            source = crawler.sources.get(monitor.get("source") or "")
+            if source is not None and source.requires_network:
+                cleaned += prune_filtered_listings(conn, int(monitor["id"]), monitor.get("filters"))
     if settings.demo_seed:
         seed_demo(database)
-    crawler = engine or CrawlerEngine(database, settings)
+    if cleaned:
+        crawler.log("info", f"启动时按当前筛选规则清理了 {cleaned} 条不再符合条件的旧挂牌")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -372,6 +428,10 @@ def create_app(
         payload: dict[str, Any] = {"code": exc.code, "message": exc.message}
         payload.update(exc.extra)
         return JSONResponse(status_code=exc.status_code, content={"detail": payload})
+
+    @app.exception_handler(AIError)
+    async def _ai_error_handler(request: Request, exc: AIError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content={"detail": {"code": exc.code, "message": exc.message}})
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -493,15 +553,123 @@ def create_app(
                     "UPDATE monitors SET last_crawled_at = NULL, next_crawl_at = ? WHERE id = ?",
                     (to_iso(now) if updated and updated.get("enabled") else None, monitor_id),
                 )
+            pruned_filtered = 0
+            if updated is not None and not source_changed:
+                source_obj = crawler.sources.get(updated.get("source") or "")
+                if source_obj is not None and source_obj.requires_network:
+                    pruned_filtered = prune_filtered_listings(conn, monitor_id, updated.get("filters"))
             detail = _monitor_detail(conn, monitor_id)
         assert detail is not None
         crawler.log(
             "info",
-            f"更新监控项「{detail['name']}」" + ("，数据源变更后已清空旧行情数据" if source_changed else ""),
+            f"更新监控项「{detail['name']}」"
+            + ("，数据源变更后已清空旧行情数据" if source_changed else "")
+            + (f"，按当前筛选规则清理 {pruned_filtered} 条不符合条件的挂牌" if pruned_filtered else ""),
             monitor_id=monitor_id,
         )
         detail["data_reset"] = source_changed
+        detail["filtered_pruned"] = pruned_filtered
         return detail
+
+    @app.post("/api/monitors/{monitor_id}/ai-suggest")
+    async def ai_suggest_monitor_rules(
+        monitor_id: int,
+        request: Request,
+        payload: AISuggestBody | None = None,
+    ) -> dict[str, Any]:
+        database = _db(request)
+        app_settings: AppSettings = request.app.state.settings
+        config = effective_ai_config(database, app_settings)
+        if not ai_config_ready(config):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "ai_not_configured",
+                    "message": "尚未启用或配置 AI 模型：请先到「设置 → AI 模型」填写接口地址与模型并启用",
+                },
+            )
+        with database.session() as conn:
+            monitor = repository.get_monitor(conn, monitor_id)
+            if monitor is None:
+                raise _not_found_monitor(monitor_id)
+            rows = conn.execute(
+                "SELECT id, title, price, first_seen_at FROM listings "
+                "WHERE monitor_id = ? AND status = 'active' ORDER BY first_seen_at DESC, id DESC",
+                (monitor_id,),
+            ).fetchall()
+        if not rows:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "ai_no_listings", "message": "当前没有在售挂牌可供审查，请先执行一次巡检采集数据"},
+            )
+        all_listings = [
+            {"id": int(row["id"]), "title": str(row["title"] or ""), "price": float(row["price"])}
+            for row in rows
+        ]
+        selected_ids: list[int] = []
+        if payload is not None:
+            for raw_id in payload.listing_ids:
+                value_id = int(raw_id)
+                if value_id not in selected_ids:
+                    selected_ids.append(value_id)
+        selection_mode = bool(selected_ids)
+        if selection_mode:
+            listing_by_id = {item["id"]: item for item in all_listings}
+            selected_listings = [listing_by_id[lid] for lid in selected_ids if lid in listing_by_id]
+            if not selected_listings:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": "ai_no_listings", "message": "勾选的挂牌已不在当前在售列表中，请刷新页面后重新勾选"},
+                )
+            sample = selected_listings[:200]
+        else:
+            try:
+                max_listings = int(config.get("max_listings") or DEFAULT_AI_SETTINGS["max_listings"])
+            except (TypeError, ValueError):
+                max_listings = int(DEFAULT_AI_SETTINGS["max_listings"])
+            sample = all_listings[: max(10, min(max_listings, 200))]
+        suggestion = await suggest_rule_suggestions(config, monitor, sample, selected_only=selection_mode)
+        suggested = suggestion["suggested_filters"]
+        current_filters = monitor.get("filters") if isinstance(monitor.get("filters"), dict) else {}
+        merged_filters = merge_filters(current_filters, suggested)
+        preview = preview_filter_removals(all_listings, merged_filters)
+        listing_by_id = {item["id"]: item for item in all_listings}
+        flagged: list[dict[str, Any]] = []
+        for item in suggestion["flagged_listings"]:
+            row = listing_by_id.get(int(item["id"]))
+            if row is None:
+                continue
+            flagged.append(
+                {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "price": row["price"],
+                    "reason": item.get("reason") or "",
+                }
+            )
+        _engine(request).log(
+            "info",
+            f"AI 规则助手已审查「{monitor['name']}」的 {len(sample)} 条"
+            + ("所选挂牌" if selection_mode else "在售挂牌")
+            + f"（模型：{config.get('model') or '未知'}）",
+            monitor_id=monitor_id,
+        )
+        return {
+            "monitor_id": monitor_id,
+            "provider": str(config.get("provider") or ""),
+            "model": str(config.get("model") or ""),
+            "selection_mode": selection_mode,
+            "selected_count": len(sample),
+            "analyzed_count": len(sample),
+            "active_total": len(all_listings),
+            "current_filters": monitor.get("filters") if isinstance(monitor.get("filters"), dict) else {},
+            "suggested_filters": suggested,
+            "merged_filters": merged_filters,
+            "summary": suggestion["summary"],
+            "notes": suggestion["notes"],
+            "flagged_listings": flagged[:20],
+            "preview": preview,
+        }
 
     @app.delete("/api/monitors/{monitor_id}")
     async def delete_monitor(monitor_id: int, request: Request) -> dict[str, Any]:
@@ -682,9 +850,57 @@ def create_app(
             },
             "crawler": public_crawler_settings(crawler_settings, cfg),
             "defaults": defaults,
+            "ai": public_ai_settings(database, cfg),
+            "ai_defaults": {k: v for k, v in DEFAULT_AI_SETTINGS.items() if k != "api_key"},
             "sources": [source.describe() for source in request.app.state.engine.sources.values()],
             "compliance": COMPLIANCE_NOTICE,
         }
+
+    @app.put("/api/settings/ai")
+    async def update_ai_settings(payload: AISettingsUpdate, request: Request) -> dict[str, Any]:
+        database = _db(request)
+        cfg: AppSettings = request.app.state.settings
+        raw = payload.model_dump(exclude_unset=True)
+        clear_key = bool(raw.pop("clear_api_key", False))
+        key_value = raw.pop("api_key", None)
+        patch: dict[str, Any] = {}
+        for key in ("enabled", "provider", "base_url", "model", "timeout_seconds", "max_listings"):
+            if key in raw and raw[key] is not None:
+                patch[key] = raw[key]
+        if "provider" in patch:
+            patch["provider"] = str(patch["provider"]).strip()[:40] or "custom"
+        if "model" in patch:
+            patch["model"] = str(patch["model"]).strip()
+        if clear_key:
+            patch["api_key"] = ""
+        elif key_value is not None:
+            patch["api_key"] = key_value.strip()
+        save_ai_settings(database, patch)
+        saved = load_ai_settings(database)
+        crawler = _engine(request)
+        if "enabled" in patch:
+            crawler.log("info", "已启用 AI 规则助手" if saved.get("enabled") else "已停用 AI 规则助手")
+        else:
+            crawler.log("info", f"AI 模型设置已更新（模型：{saved.get('model') or '未设置'}）")
+        return {"ai": public_ai_settings(database, cfg)}
+
+    @app.post("/api/settings/ai/test")
+    async def test_ai_settings(payload: AITestBody, request: Request) -> dict[str, Any]:
+        database = _db(request)
+        cfg: AppSettings = request.app.state.settings
+        config = effective_ai_config(database, cfg)
+        if payload.base_url and payload.base_url.strip():
+            config["base_url"] = payload.base_url.strip().rstrip("/")
+        if payload.model and payload.model.strip():
+            config["model"] = payload.model.strip()
+        if payload.api_key and payload.api_key.strip():
+            config["api_key"] = payload.api_key.strip()
+        if not str(config.get("base_url") or "").strip() or not str(config.get("model") or "").strip():
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "ai_not_configured", "message": "请先填写 AI 接口地址与模型名称"},
+            )
+        return await test_ai_connection(config)
 
     @app.put("/api/settings/crawler")
     async def update_crawler_settings(payload: CrawlerSettingsUpdate, request: Request) -> dict[str, Any]:

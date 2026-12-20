@@ -299,6 +299,50 @@ def test_monitor_crud_favorites_run_and_delete(client):
     assert client.delete(f"/api/monitors/{monitor_id}").status_code == 404
 
 
+def test_filter_update_immediately_prunes_excluded_active_listings(client, db):
+    from app import repository
+    from app.sources.base import ListingDTO
+    from app.timeutil import local_now
+
+    r = client.post(
+        "/api/monitors",
+        json={
+            "name": "闲鱼过滤即时生效",
+            "keyword": "DDR5 5600 16G 笔记本内存",
+            "source": "xianyu",
+            "run_now": False,
+            "filters": {"exclude_keywords": ["求购"]},
+        },
+    )
+    assert r.status_code == 201, r.text
+    monitor_id = r.json()["id"]
+    with db.session() as conn:
+        monitor = repository.get_monitor(conn, monitor_id)
+        repository.apply_crawl_results(
+            conn,
+            monitor,
+            [
+                ListingDTO("B1", "DDR5 16G 笔记本内存 诚心收 一根", 300.0),
+                ListingDTO("B2", "DDR5 16G 笔记本内存 单条", 320.0),
+            ],
+            complete=True,
+            now=local_now(),
+            estimated=False,
+        )
+
+    r = client.patch(
+        f"/api/monitors/{monitor_id}",
+        json={"filters": {"exclude_keywords": ["求购", "诚心收"]}},
+    )
+    assert r.status_code == 200, r.text
+    detail = r.json()
+    assert detail["counts"]["active"] == 1
+    assert detail["stats"]["active_count"] == 1
+    listing_res = client.get(f"/api/monitors/{monitor_id}/listings?status=active").json()
+    assert [item["platform_item_id"] for item in listing_res["items"]] == ["B2"]
+    assert client.get(f"/api/monitors/{monitor_id}/transactions").json()["items"] == []
+
+
 def test_create_monitor_without_run_and_xianyu_without_cookie(client):
     r = client.post(
         "/api/monitors",

@@ -798,6 +798,11 @@ table.data-table tr.selected-run td:first-child { box-shadow: inset 3px 0 0 var(
   border-bottom: 1px solid var(--border);
 }
 .listing-row:last-child { border-bottom: none; }
+.listing-row.selected { background: var(--accent-soft); border-radius: 8px; }
+.lr-select-wrap { flex: none; display: flex; align-items: center; padding: 2px 2px 2px 0; cursor: pointer; }
+.lr-select-wrap input { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+.lr-select-all-wrap { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.lr-select-all-wrap input { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
 .lr-main { flex: 1; min-width: 0; }
 .lr-title {
   font-size: 13.5px;

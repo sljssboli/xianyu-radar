@@ -482,3 +482,45 @@ def test_filter_listings_applies_keyword_and_price_rules():
     assert filter_listings(items, {}) == (items, 0)
     kept2, dropped2 = filter_listings(items, {"exclude_keywords": "求购, 32G"})
     assert len(kept2) == 3 and dropped2 == 2
+
+
+def test_filter_edits_during_run_apply_latest_rules_and_prune_old_listings(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock, max_pages=2)
+    first_items = [
+        dto("K1", 500.0, "DDR5 16G 笔记本内存 诚心收"),
+        dto("K2", 300.0, "DDR5 16G 笔记本内存 正常单条"),
+    ]
+    engine, _sleeps = make_engine(
+        db, app_settings, clock, ScriptedSource([CrawlPage(items=first_items, has_more=False, total=2)])
+    )
+    assert run(engine.run_monitor(monitor["id"]))["status"] == "success"
+
+    def second_page(mon, page, ctx):
+        with db.session() as conn:
+            repository.update_monitor(
+                conn, monitor["id"], {"filters": {"exclude_keywords": ["诚心收"]}}, clock()
+            )
+        return CrawlPage(items=[dto("K3", 600.0, "DDR5 16G 笔记本内存 诚心收 全新")], has_more=False, total=4)
+
+    engine2, _sleeps = make_engine(
+        db,
+        app_settings,
+        clock,
+        ScriptedSource([CrawlPage(items=first_items, has_more=True, total=4), second_page]),
+    )
+    record = run(engine2.run_monitor(monitor["id"]))
+    assert record["status"] == "success"
+    assert record["details"]["filtered_out"] == 2
+    assert record["details"]["pruned_filtered"] == 1
+    with db.session() as conn:
+        listings = repository.list_listings(conn, monitor["id"], status="active", limit=10)
+        transactions = conn.execute(
+            "SELECT COUNT(*) AS c FROM transactions WHERE monitor_id = ?", (monitor["id"],)
+        ).fetchone()["c"]
+        logs = repository.get_logs(conn, run_id=record["id"], limit=50)
+    assert [item["platform_item_id"] for item in listings["items"]] == ["K2"]
+    assert listings["counts"]["active"] == 1
+    assert transactions == 0
+    assert any("巡检期间筛选规则已更新" in log["message"] for log in logs)
+    assert any("清理 1 条" in log["message"] for log in logs)

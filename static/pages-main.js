@@ -296,6 +296,7 @@
             '<button type="button" class="btn primary" data-action="run-monitor" data-id="' + m.id + '">' + icon('play') + '<span>立即巡检</span></button>' +
             '<button type="button" class="btn ghost" data-action="fav-monitor" data-id="' + m.id + '">' + icon('star') + '<span>' + (m.is_favorite ? '取消收藏' : '收藏品类') + '</span></button>' +
             '<button type="button" class="btn ghost" data-action="monitor-edit" data-id="' + m.id + '">' + icon('edit') + '<span>编辑</span></button>' +
+            (m.source === 'xianyu' ? '<button type="button" class="btn ghost" data-action="ai-suggest" data-id="' + m.id + '" title="在挂牌商品中勾选要审查的挂牌后调用 AI 建议规则">' + icon('ai') + '<span>AI 规则助手</span></button>' : '') +
             '<button type="button" class="btn danger" data-action="delete-monitor" data-id="' + m.id + '" data-name="' + esc(m.name) + '">' + icon('trash') + '<span>删除</span></button>' +
           '</div>' +
         '</div>' +
@@ -311,6 +312,13 @@
     ctx.root.innerHTML = hero;
     var panel = ctx.root.querySelector('#tab-panel');
     var currentActions = {};
+    var aiSelected = {};
+    function aiSelectedIds() {
+      return Object.keys(aiSelected).map(Number).filter(function (n) { return isFinite(n) && n > 0; });
+    }
+    function clearAiSelection() {
+      Object.keys(aiSelected).forEach(function (key) { delete aiSelected[key]; });
+    }
 
     function goTab(name, extra) {
       var patch = Object.assign({ tab: name }, extra || {});
@@ -428,6 +436,12 @@
             '</select>' +
             '<div class="search-box" style="flex:1 1 180px;min-width:150px">' + icon('search') + '<input class="input sm" id="listings-q" type="search" placeholder="搜索标题 / 卖家 / 地区" value="' + esc(ctx.query.q || '') + '" autocomplete="off"></div>' +
             '<button type="button" class="btn sm ' + (listFav ? 'primary' : 'ghost') + '" id="listings-fav-toggle" title="只看收藏的商品">' + icon('star', 'xs') + '<span>仅收藏</span></button>' +
+            (m.source === 'xianyu'
+              ? '<label class="lr-select-all-wrap" id="listings-select-all-wrap" title="勾选/取消当前已加载的在售挂牌" style="display:none"><input type="checkbox" id="listings-select-all"><span>全选已加载</span></label>' +
+                '<span class="card-sub" id="listings-selected-info" style="white-space:nowrap"></span>' +
+                '<button type="button" class="btn sm ghost" id="listings-clear-selection" style="display:none">清空</button>' +
+                '<button type="button" class="btn sm ghost" id="listings-ai-btn" title="仅对勾选的挂牌调用 AI 审查并建议追加筛选规则">' + icon('ai', 'xs') + '<span>AI 审查</span></button>'
+              : '') +
           '</div>' +
           '<div class="page-head-info mb-12" id="listings-info"></div>' +
           '<div id="listings-box"><div class="page-loading"><span class="spinner"></span>加载挂牌商品…</div></div>' +
@@ -437,13 +451,41 @@
       var listBox = panel.querySelector('#listings-box');
       var listInfo = panel.querySelector('#listings-info');
       var moreWrap = panel.querySelector('#listings-more');
+      var aiBtn = panel.querySelector('#listings-ai-btn');
       var listState = { items: [], total: 0, q: ctx.query.q || '', loading: false, seq: 0 };
+
+      function updateSelectionUi() {
+        var ids = aiSelectedIds();
+        var infoEl = panel.querySelector('#listings-selected-info');
+        if (infoEl) infoEl.textContent = ids.length ? '已选 ' + ids.length + ' 条' : '';
+        var clearEl = panel.querySelector('#listings-clear-selection');
+        if (clearEl) clearEl.style.display = ids.length ? '' : 'none';
+        var checkboxes = Array.prototype.slice.call(listBox.querySelectorAll('.lr-select'));
+        var checkedCount = checkboxes.filter(function (cb) { return cb.checked; }).length;
+        var allWrap = panel.querySelector('#listings-select-all-wrap');
+        if (allWrap) allWrap.style.display = checkboxes.length ? '' : 'none';
+        var selectAll = panel.querySelector('#listings-select-all');
+        if (selectAll) {
+          selectAll.checked = checkboxes.length > 0 && checkedCount === checkboxes.length;
+          selectAll.indeterminate = checkedCount > 0 && checkedCount < checkboxes.length;
+        }
+        if (aiBtn) aiBtn.innerHTML = icon('ai', 'xs') + '<span>AI 审查' + (ids.length ? '（' + ids.length + '）' : '') + '</span>';
+      }
+
+      function syncRowSelection(cb) {
+        var listingId = Number(cb.getAttribute('data-id'));
+        if (!isFinite(listingId) || listingId <= 0) return;
+        if (cb.checked) aiSelected[listingId] = true;
+        else delete aiSelected[listingId];
+        var row = cb.closest ? cb.closest('.listing-row') : null;
+        if (row) row.classList.toggle('selected', cb.checked);
+      }
 
       async function loadListings(reset) {
         if (listState.loading && !reset) return;
         var seq = ++listState.seq;
         listState.loading = true;
-        if (reset) { listState.items = []; }
+        if (reset) { listState.items = []; clearAiSelection(); }
         try {
           var res = await Radar.api.listings(id, {
             status: listStatus, sort: listSort, favorite: listFav ? 1 : 0, q: listState.q,
@@ -470,7 +512,16 @@
             : '换个状态或清空搜索关键词试试。';
           listBox.innerHTML = '<div class="empty"><div class="empty-icon">' + icon('tag') + '</div><strong>没有符合条件的挂牌</strong><span>' + tipText + '</span></div>';
         } else {
-          listBox.innerHTML = listState.items.map(function (it) { return components.listingRow(it); }).join('');
+          listBox.innerHTML = listState.items.map(function (it) {
+            var selectable = m.source === 'xianyu' && it.status === 'active';
+            return components.listingRow(it, { selectable: selectable, selected: selectable && !!aiSelected[it.id] });
+          }).join('');
+          listBox.querySelectorAll('.lr-select').forEach(function (cb) {
+            cb.addEventListener('change', function () {
+              syncRowSelection(cb);
+              updateSelectionUi();
+            });
+          });
         }
         listInfo.textContent = '共 ' + listState.total + ' 条' + (listState.q ? '（搜索：「' + listState.q + '」）' : '') + (listFav ? ' · 仅看收藏商品' : '') + (listState.items.length ? ' · 已显示 ' + listState.items.length + ' 条' : '');
         var remain = listState.total - listState.items.length;
@@ -483,6 +534,7 @@
           moreBtn.innerHTML = '<span class="spinner"></span><span>加载中…</span>';
           loadListings(false);
         });
+        updateSelectionUi();
       }
       loadListings(true);
 
@@ -510,6 +562,35 @@
           listState.q = qInput.value.trim();
           loadListings(true);
         }, 260);
+      });
+      var selectAllEl = panel.querySelector('#listings-select-all');
+      if (selectAllEl) selectAllEl.addEventListener('change', function () {
+        var checked = !!selectAllEl.checked;
+        listBox.querySelectorAll('.lr-select').forEach(function (cb) {
+          cb.checked = checked;
+          syncRowSelection(cb);
+        });
+        updateSelectionUi();
+      });
+      var clearSelBtn = panel.querySelector('#listings-clear-selection');
+      if (clearSelBtn) clearSelBtn.addEventListener('click', function () {
+        clearAiSelection();
+        listBox.querySelectorAll('.lr-select').forEach(function (cb) {
+          cb.checked = false;
+          syncRowSelection(cb);
+        });
+        updateSelectionUi();
+      });
+      if (aiBtn) aiBtn.addEventListener('click', function () {
+        var ids = aiSelectedIds();
+        if (!ids.length) {
+          Radar.toast('请先勾选要参与规则审查的挂牌（可多选），再点击「AI 审查」', 'info', 3000);
+          return;
+        }
+        Radar.openAiRuleAssistant(id, {
+          listingIds: ids,
+          onApplied: function () { if (ctx.alive()) ctx.reload(); }
+        });
       });
       ctx.onCleanup(function () { clearTimeout(qTimer); });
     }
@@ -650,6 +731,21 @@
       onDeleted: function () { location.hash = '#/monitors'; }
     });
     Radar.currentActions = Object.assign({}, currentActions, baseActions, {
+      'ai-suggest': function () {
+        var ids = aiSelectedIds();
+        if (tab === 'listings' && ids.length) {
+          Radar.openAiRuleAssistant(id, {
+            listingIds: ids,
+            onApplied: function () { if (ctx.alive()) ctx.reload(); }
+          });
+          return;
+        }
+        Radar.toast('请在「挂牌商品」中勾选要参与规则审查的挂牌（可多选），再点击「AI 审查」', 'info', 3600);
+        if (tab !== 'listings') {
+          Radar.setQuery({ tab: 'listings', status: 'active', sort: null, fav: null, q: null });
+          ctx.reload();
+        }
+      },
       'fav-listing': Radar.listingFavoriteAction({
         onChange: async function () {
           if (!ctx.alive()) return;

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import sqlite3
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable
 
@@ -132,6 +133,29 @@ def filter_listings(items: list[ListingDTO], filters: Any) -> tuple[list[Listing
     return kept, len(items) - len(kept)
 
 
+def prune_filtered_listings(conn: sqlite3.Connection, monitor_id: int, filters: Any) -> int:
+    """删除在售但不符合当前本地筛选规则的旧挂牌，使新规则立即生效。"""
+    if not isinstance(filters, dict) or not filters:
+        return 0
+    rows = conn.execute(
+        "SELECT id, title, price FROM listings WHERE monitor_id = ? AND status = 'active'",
+        (monitor_id,),
+    ).fetchall()
+    rejected = [
+        int(row["id"])
+        for row in rows
+        if filter_rejection_reason(
+            ListingDTO(str(row["id"]), row["title"] or "", float(row["price"])), filters
+        )
+    ]
+    if not rejected:
+        return 0
+    placeholders = ",".join("?" for _ in rejected)
+    conn.execute(f"DELETE FROM listing_price_history WHERE listing_id IN ({placeholders})", rejected)
+    conn.execute(f"DELETE FROM listings WHERE id IN ({placeholders})", rejected)
+    return len(rejected)
+
+
 def explain_filter_rejections(items: list[ListingDTO], filters: Any, limit: int = 2) -> list[str]:
     examples: list[str] = []
     for dto in items:
@@ -166,9 +190,11 @@ def describe_filters(filters: Any) -> str:
     required = _clean_keyword_list(filters.get("required_keywords"))
     excluded = _clean_keyword_list(filters.get("exclude_keywords"))
     if required:
-        parts.append("必含 " + "、".join(required[:4]))
+        shown = "、".join(required[:4]) + (f" 等 {len(required)} 个" if len(required) > 4 else "")
+        parts.append("必含 " + shown)
     if excluded:
-        parts.append("排除 " + "、".join(excluded[:6]))
+        shown = "、".join(excluded[:6]) + (f" 等 {len(excluded)} 个" if len(excluded) > 6 else "")
+        parts.append("排除 " + shown)
     return "，".join(parts) if parts else "未设置筛选规则"
 
 
@@ -207,6 +233,11 @@ class CrawlerEngine:
     # ------------------------------------------------------------------ basics
     def now(self) -> datetime:
         return self._now()
+
+    def _fresh_monitor(self, monitor_id: int, fallback: dict[str, Any]) -> dict[str, Any]:
+        with self.db.session() as conn:
+            latest = repository.get_monitor(conn, monitor_id)
+        return latest or fallback
 
     def _log(
         self,
@@ -640,10 +671,11 @@ class CrawlerEngine:
                     if len(raw_sample) < 5:
                         raw_sample.append(dto)
                 if source.requires_network:
-                    page_items, dropped = filter_listings(page_items, monitor.get("filters"))
+                    latest_filters = self._fresh_monitor(monitor_id, monitor).get("filters")
+                    page_items, dropped = filter_listings(page_items, latest_filters)
                     if dropped:
                         filtered_out += dropped
-                        examples = explain_filter_rejections(result.items, monitor.get("filters"), limit=2)
+                        examples = explain_filter_rejections(result.items, latest_filters, limit=2)
                         ctx.log(
                             "info",
                             f"第 {page} 页按筛选规则过滤掉 {dropped} 条不相关结果"
@@ -678,7 +710,22 @@ class CrawlerEngine:
 
         try:
             finished_at = self.now()
+            latest_monitor = self._fresh_monitor(monitor_id, monitor)
             items_list = list(collected.values())
+            pruned_filtered = 0
+            if source.requires_network:
+                items_list, late_filtered = filter_listings(items_list, latest_monitor.get("filters"))
+                if late_filtered:
+                    filtered_out += late_filtered
+                    ctx.log(
+                        "info",
+                        f"巡检期间筛选规则已更新，按最新规则过滤掉 {late_filtered} 条已解析结果",
+                    )
+                with self.db.session() as conn:
+                    pruned_filtered = prune_filtered_listings(conn, monitor_id, latest_monitor.get("filters"))
+                if pruned_filtered:
+                    ctx.log("info", f"按当前筛选规则清理 {pruned_filtered} 条不再符合条件的旧挂牌")
+            monitor = latest_monitor
             complete = error_kind is None and not last_has_more
 
             if error_kind is None and not items_list:
@@ -793,6 +840,7 @@ class CrawlerEngine:
                 "snapshot_id": snapshot["id"] if snapshot else None,
                 "raw_items": raw_seen,
                 "filtered_out": filtered_out,
+                "pruned_filtered": pruned_filtered,
             }
             if cooldown_until is not None:
                 details["cooldown_until"] = to_iso(cooldown_until)

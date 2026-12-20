@@ -269,6 +269,9 @@
     logs: function (params) { return request('GET', '/api/logs' + buildQuery(params)); },
     settings: function () { return request('GET', '/api/settings'); },
     saveCrawlerSettings: function (body) { return request('PUT', '/api/settings/crawler', body); },
+    saveAISettings: function (body) { return request('PUT', '/api/settings/ai', body); },
+    testAISettings: function (body) { return request('POST', '/api/settings/ai/test', body || {}); },
+    aiSuggest: function (id, listingIds) { return request('POST', '/api/monitors/' + encodeURIComponent(id) + '/ai-suggest', { listing_ids: listingIds || [] }); },
     importCookie: function (text, source) { return request('POST', '/api/settings/import-cookie', { text: text, source: source || 'manual' }); },
     testSource: function (body) { return request('POST', '/api/settings/test-source', body); },
     resetDemo: function () { return request('POST', '/api/demo/reset'); }
