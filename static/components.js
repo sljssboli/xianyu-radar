@@ -580,7 +580,7 @@
           '</div>' +
         '</details>' +
         '<div class="field full"><label for="mf-notes">备注（可选）</label><textarea class="textarea" id="mf-notes" maxlength="500" placeholder="记录监控目的、参考来源等">' + esc(m.notes || '') + '</textarea></div>' +
-        (monitor ? '' : '<div class="field full"><label class="switch"><input type="checkbox" id="mf-run" checked><span class="switch-track"></span><span>保存后立即巡检一次</span></label><span class="hint">闲鱼数据源若未配置 Cookie，会生成一条「已跳过」记录而不访问平台。</span></div>') +
+        (monitor ? '' : '<div class="field full"><label class="switch"><input type="checkbox" id="mf-run" checked><span class="switch-track"></span><span>保存后立即巡检一次</span></label><span class="hint">保存后立即在后台开始首次巡检，不阻塞保存弹窗；闲鱼数据源若未配置 Cookie，会生成一条「已跳过」记录而不访问平台。</span></div>') +
         '<div class="field full"><div class="notice bad" id="mf-error" style="display:none"></div></div>' +
       '</div>';
   }

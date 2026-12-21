@@ -581,7 +581,7 @@
           '<div class="card-head"><div><div class="card-title">' + icon('shield') + '巡检调度状态</div><div class="card-sub">实时状态，用于控制和排查后台巡检</div></div>' +
             '<button type="button" class="btn ghost sm" data-action="tick" title="立即执行一次调度检查">' + icon('bolt', 'xs') + '<span>触发调度检查</span></button></div>' +
           '<div id="status-card-body">' + statusCardHtml(status) + '</div>' +
-          '<div class="notice mt-12">' + icon('info') + '<div>「触发调度检查」只会在有到期监控项、且不处于暂停 / 冷却 / 夜间休眠时真正执行巡检；它是手动调试调度的入口，不会绕过冷却与预算。</div></div>' +
+          '<div class="notice mt-12">' + icon('info') + '<div>「触发调度检查」只会在有到期监控项、且不处于暂停 / 冷却 / 夜间休眠时真正执行巡检；它是手动调试调度的入口，不会绕过冷却与预算。冷却期间可点「解除冷却」清除本地冷却计时并关闭旧会话，但不会绕过平台校验，平台侧风控仍生效时会再次触发校验并重新冷却。</div></div>' +
         '</section>' +
 
         // ------------------------------------------------ xianyu cookie card
