@@ -195,7 +195,9 @@ def list_listings(
     if status == "active":
         where.append("l.status = 'active'")
     elif status in ("sold", "ended"):
-        where.append("l.status != 'active'")
+        where.append("l.status = 'sold'")
+    elif status == "excluded":
+        where.append("l.status = 'excluded'")
     if favorite_only:
         where.append("l.is_favorite = 1")
     q = (q or "").strip()
@@ -225,7 +227,8 @@ def list_listings(
         """
         SELECT
             COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active,
-            COALESCE(SUM(CASE WHEN status != 'active' THEN 1 ELSE 0 END), 0) AS sold,
+            COALESCE(SUM(CASE WHEN status = 'sold' THEN 1 ELSE 0 END), 0) AS sold,
+            COALESCE(SUM(CASE WHEN status = 'excluded' THEN 1 ELSE 0 END), 0) AS excluded,
             COALESCE(SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END), 0) AS favorites
         FROM listings WHERE monitor_id = ?
         """,
@@ -237,6 +240,7 @@ def list_listings(
         "counts": {
             "active": int(counts_row["active"]),
             "sold": int(counts_row["sold"]),
+            "excluded": int(counts_row["excluded"]),
             "favorites": int(counts_row["favorites"]),
         },
     }
@@ -309,6 +313,22 @@ def toggle_listing_favorite(
         "favorite_at": updated["favorite_at"],
         "favorite_price": float(updated["favorite_price"]) if updated["favorite_price"] is not None else None,
     }
+
+
+def set_listing_excluded(conn: sqlite3.Connection, listing_id: int, excluded: bool) -> bool:
+    """手动排除 / 恢复挂牌：排除后不再计入在售，后续巡检也不会把它加回来。"""
+    row = conn.execute("SELECT id, status FROM listings WHERE id = ?", (listing_id,)).fetchone()
+    if row is None:
+        return False
+    if excluded:
+        conn.execute(
+            "UPDATE listings SET status = 'excluded', is_favorite = 0, favorite_at = NULL, favorite_price = NULL, "
+            "ended_at = NULL, ended_price = NULL, estimated = 0 WHERE id = ?",
+            (listing_id,),
+        )
+    elif row["status"] == "excluded":
+        conn.execute("UPDATE listings SET status = 'active' WHERE id = ?", (listing_id,))
+    return True
 
 
 def toggle_monitor_favorite(
@@ -521,10 +541,14 @@ def get_frequency(conn: sqlite3.Connection, monitor_id: int, now: datetime) -> d
         conn, "SELECT COUNT(*) FROM listings WHERE monitor_id = ? AND status = 'active'", (monitor_id,)
     )
     new_24h = _count_since(
-        conn, "SELECT COUNT(*) FROM listings WHERE monitor_id = ? AND first_seen_at >= ?", (monitor_id, since_24h)
+        conn,
+        "SELECT COUNT(*) FROM listings WHERE monitor_id = ? AND status != 'excluded' AND first_seen_at >= ?",
+        (monitor_id, since_24h),
     )
     new_7d = _count_since(
-        conn, "SELECT COUNT(*) FROM listings WHERE monitor_id = ? AND first_seen_at >= ?", (monitor_id, since_7d)
+        conn,
+        "SELECT COUNT(*) FROM listings WHERE monitor_id = ? AND status != 'excluded' AND first_seen_at >= ?",
+        (monitor_id, since_7d),
     )
     tx_row_24 = conn.execute(
         "SELECT COUNT(*) AS c, AVG(price) AS a FROM transactions WHERE monitor_id = ? AND occurred_at >= ?",
@@ -536,7 +560,7 @@ def get_frequency(conn: sqlite3.Connection, monitor_id: int, now: datetime) -> d
     ).fetchone()
     duration_rows = conn.execute(
         "SELECT first_seen_at, ended_at FROM listings "
-        "WHERE monitor_id = ? AND status != 'active' AND ended_at IS NOT NULL AND ended_at >= ?",
+        "WHERE monitor_id = ? AND status = 'sold' AND ended_at IS NOT NULL AND ended_at >= ?",
         (monitor_id, since_30d),
     ).fetchall()
     durations: list[float] = []
@@ -576,9 +600,9 @@ def get_overview(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
     monitors_enabled = _count_since(conn, "SELECT COUNT(*) FROM monitors WHERE enabled = 1", ())
     favorite_monitors = _count_since(conn, "SELECT COUNT(*) FROM monitors WHERE is_favorite = 1", ())
     active_listings = _count_since(conn, "SELECT COUNT(*) FROM listings WHERE status = 'active'", ())
-    tracked_listings = _count_since(conn, "SELECT COUNT(*) FROM listings", ())
+    tracked_listings = _count_since(conn, "SELECT COUNT(*) FROM listings WHERE status != 'excluded'", ())
     favorite_listings = _count_since(conn, "SELECT COUNT(*) FROM listings WHERE is_favorite = 1", ())
-    new_24h = _count_since(conn, "SELECT COUNT(*) FROM listings WHERE first_seen_at >= ?", (since_24h,))
+    new_24h = _count_since(conn, "SELECT COUNT(*) FROM listings WHERE status != 'excluded' AND first_seen_at >= ?", (since_24h,))
     tx_24 = conn.execute(
         "SELECT COUNT(*) AS c, AVG(price) AS a FROM transactions WHERE occurred_at >= ?", (since_24h,)
     ).fetchone()
@@ -641,7 +665,7 @@ def get_favorites(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
         SELECT l.*, m.name AS monitor_name, m.keyword AS monitor_keyword, m.target_price AS monitor_target_price,
                m.source AS monitor_source, m.category AS monitor_category
         FROM listings l JOIN monitors m ON m.id = l.monitor_id
-        WHERE l.is_favorite = 1 ORDER BY l.favorite_at DESC, l.id DESC
+        WHERE l.is_favorite = 1 AND l.status != 'excluded' ORDER BY l.favorite_at DESC, l.id DESC
         """
     ).fetchall()
     histories = _history_map(conn, [int(row["id"]) for row in listing_rows])
@@ -661,6 +685,22 @@ def get_favorites(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
     return {"monitors": monitors, "listings": listings}
 
 
+def _in_finished_price_window(price: float, price_window: tuple[str, float] | None) -> bool:
+    """价格排序下，翻页上限截断的结果窗口之外是否仍可判定该挂牌本应出现。
+
+    价格升序时扫描窗口覆盖最低价的连续区间：价格严格低于窗口最高价却未出现 → 已成交/下架；
+    价格降序时同理。边界价可能与窗口末端同价商品互换位置，因此用严格不等号排除。
+    """
+    if price_window is None:
+        return False
+    direction, boundary = price_window
+    if direction == "asc":
+        return price < boundary
+    if direction == "desc":
+        return price > boundary
+    return False
+
+
 def apply_crawl_results(
     conn: sqlite3.Connection,
     monitor: dict[str, Any],
@@ -669,6 +709,7 @@ def apply_crawl_results(
     complete: bool,
     now: datetime,
     estimated: bool,
+    price_window: tuple[str, float] | None = None,
 ) -> dict[str, int]:
     monitor_id = int(monitor["id"])
     iso = to_iso(now)
@@ -685,6 +726,9 @@ def apply_crawl_results(
         seen.add(item_id)
         price = round(float(dto.price), 2)
         row = existing.get(item_id)
+        if row is not None and row["status"] == "excluded":
+            # 已被手动排除：保持排除状态，既不恢复在售，也不重复计入新挂牌
+            continue
         if row is None:
             cur = conn.execute(
                 """
@@ -810,11 +854,13 @@ def apply_crawl_results(
             updated_meta += 1
 
     ended_items = 0
-    if complete:
+    if complete or price_window is not None:
         for item_id, row in existing.items():
             if row["status"] != "active" or item_id in seen:
                 continue
             price = float(row["price"])
+            if not complete and not _in_finished_price_window(price, price_window):
+                continue
             conn.execute(
                 "UPDATE listings SET status = 'sold', ended_at = ?, ended_price = ?, estimated = ?, last_seen_at = ? "
                 "WHERE id = ?",

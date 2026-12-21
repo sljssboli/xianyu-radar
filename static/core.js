@@ -260,6 +260,9 @@
       if (favorite !== undefined && favorite !== null) body.favorite = favorite;
       return request('POST', '/api/listings/' + encodeURIComponent(id) + '/favorite', body);
     },
+    excludeListing: function (id, excluded) {
+      return request('POST', '/api/listings/' + encodeURIComponent(id) + '/exclude', { excluded: excluded !== false });
+    },
     favorites: function () { return request('GET', '/api/favorites'); },
     activity: function (params) { return request('GET', '/api/activity' + buildQuery(params)); },
     crawlerStatus: function () { return request('GET', '/api/crawler/status'); },
@@ -366,7 +369,8 @@
     monitors: { title: '监控项', subtitle: '管理监控品类、最低价与目标价提醒' },
     detail: { title: '监控详情', subtitle: '价格曲线、挂牌商品、成交与频率分析' },
     favorites: { title: '收藏夹', subtitle: '收藏的品类与商品，对比收藏价与当前价格' },
-    activity: { title: '买卖动态', subtitle: '成交记录、巡检记录与运行日志' },
+    activity: { title: '买卖动态', subtitle: '成交与下架记录' },
+    runs: { title: '巡检与日志', subtitle: '巡检记录与运行日志' },
     settings: { title: '设置', subtitle: '多端访问、拟人化节奏、闲鱼数据源与系统信息' }
   };
   Radar.PAGE_META = PAGE_META;
@@ -473,7 +477,11 @@
     if (head === 'monitors' && seg.length >= 2) {
       return { page: 'detail', params: { id: seg[1] }, query: parsed.query };
     }
-    if (['dashboard', 'monitors', 'favorites', 'activity', 'settings'].indexOf(head) >= 0) {
+    // 旧链接兼容：#/activity?tab=runs|logs 曾把巡检记录与运行日志放在买卖动态里
+    if (head === 'activity' && (parsed.query.tab === 'runs' || parsed.query.tab === 'logs')) {
+      return { page: 'runs', params: {}, query: parsed.query };
+    }
+    if (['dashboard', 'monitors', 'favorites', 'activity', 'runs', 'settings'].indexOf(head) >= 0) {
       return { page: head, params: {}, query: parsed.query };
     }
     return { page: 'dashboard', params: {}, query: {} };

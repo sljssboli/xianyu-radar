@@ -247,6 +247,26 @@ def test_empty_result_does_not_end_existing_listings_and_schedules_retry(app_set
     assert monitor_row["next_crawl_at"] > clock.now.isoformat(timespec="seconds")
 
 
+def test_legacy_long_break_defaults_are_migrated_once(db):
+    db.set_setting("crawler", {"long_break_every": 5, "long_break_minutes": 12, "min_delay_seconds": 3.0})
+    settings = load_crawler_settings(db)
+    assert settings["long_break_every"] == DEFAULT_CRAWLER_SETTINGS["long_break_every"] == 20
+    assert settings["long_break_minutes"] == DEFAULT_CRAWLER_SETTINGS["long_break_minutes"] == 2
+    assert settings["min_delay_seconds"] == 3.0
+    # 迁移只执行一次：之后用户手动改回 5 次 / 12 分钟不会被再次覆盖
+    save_crawler_settings(db, {"long_break_every": 5, "long_break_minutes": 12})
+    again = load_crawler_settings(db)
+    assert again["long_break_every"] == 5
+    assert again["long_break_minutes"] == 12
+
+
+def test_custom_long_break_settings_are_not_migrated(db):
+    save_crawler_settings(db, {"long_break_every": 5, "long_break_minutes": 30})
+    settings = load_crawler_settings(db)
+    assert settings["long_break_every"] == 5
+    assert settings["long_break_minutes"] == 30
+
+
 def test_budget_long_break_and_pacing(app_settings, db):
     clock = FakeClock()
     monitor = create_fake_monitor(db, clock, max_pages=2)
@@ -291,6 +311,77 @@ def test_budget_long_break_and_pacing(app_settings, db):
         repository.update_crawl_schedule(conn, monitor["id"], last_crawled_at=None, next_crawl_at=clock.now.isoformat(timespec="seconds"))
     assert run(engine.scheduler_tick()) is None
     assert len(source.calls) == 3
+
+
+def test_price_sorted_truncated_window_marks_missing_listings_sold(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock, max_pages=2, filters={"xianyu_sort": "price_asc"})
+    first_source = ScriptedSource(
+        [
+            CrawlPage(items=[dto("A", 500.0), dto("B", 600.0), dto("H", 1200.0)], has_more=True),
+            CrawlPage(items=[dto("C", 700.0), dto("D", 800.0), dto("I", 900.0), dto("K", 950.0)], has_more=True),
+        ]
+    )
+    engine, _ = make_engine(db, app_settings, clock, first_source)
+    assert run(engine.run_monitor(monitor["id"]))["status"] == "success"
+
+    # 结果仍有下一页（complete=False）：B/C/D 落在已扫描的价格区间内却消失 → 判定成交/下架；
+    # K 与窗口边界同价（可能与窗口末端商品互换位置）、H 高于边界 → 都保持 active
+    second_source = ScriptedSource(
+        [
+            CrawlPage(items=[dto("A", 500.0), dto("E", 650.0)], has_more=True),
+            CrawlPage(items=[dto("F", 750.0), dto("I", 900.0), dto("J", 950.0)], has_more=True),
+        ]
+    )
+    engine, _ = make_engine(db, app_settings, clock, second_source)
+    record = run(engine.run_monitor(monitor["id"]))
+    assert record["status"] == "success"
+    assert record["details"]["complete"] is False
+    assert record["details"]["price_window"] == {"direction": "asc", "boundary": 950.0}
+    assert record["details"]["applied"]["ended_items"] == 3
+
+    with db.session() as conn:
+        rows = {
+            r["platform_item_id"]: r["status"]
+            for r in conn.execute("SELECT platform_item_id, status FROM listings WHERE monitor_id = ?", (monitor["id"],))
+        }
+        sold_prices = sorted(
+            r["price"] for r in conn.execute("SELECT price FROM transactions WHERE monitor_id = ?", (monitor["id"],))
+        )
+    assert rows["B"] == "sold" and rows["C"] == "sold" and rows["D"] == "sold"
+    assert rows["K"] == "active" and rows["H"] == "active" and rows["A"] == "active"
+    assert sold_prices == [600.0, 700.0, 800.0]
+
+
+def test_non_price_sorted_truncated_window_keeps_missing_listings_active(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock, max_pages=2)
+    first_source = ScriptedSource(
+        [
+            CrawlPage(items=[dto("A", 500.0), dto("B", 600.0)], has_more=True),
+            CrawlPage(items=[dto("C", 700.0)], has_more=True),
+        ]
+    )
+    engine, _ = make_engine(db, app_settings, clock, first_source)
+    assert run(engine.run_monitor(monitor["id"]))["status"] == "success"
+
+    second_source = ScriptedSource(
+        [
+            CrawlPage(items=[dto("A", 500.0)], has_more=True),
+            CrawlPage(items=[dto("D", 800.0)], has_more=True),
+        ]
+    )
+    engine, _ = make_engine(db, app_settings, clock, second_source)
+    record = run(engine.run_monitor(monitor["id"]))
+    assert record["details"]["complete"] is False
+    assert "price_window" not in record["details"]
+    assert record["details"]["applied"]["ended_items"] == 0
+    with db.session() as conn:
+        statuses = {
+            r["platform_item_id"]: r["status"]
+            for r in conn.execute("SELECT platform_item_id, status FROM listings WHERE monitor_id = ?", (monitor["id"],))
+        }
+    assert statuses["B"] == "active" and statuses["C"] == "active"
 
 
 def test_busy_while_running_and_missing_monitor(app_settings, db):

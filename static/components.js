@@ -78,6 +78,7 @@
   components.listingRow = function (item, opts) {
     opts = opts || {};
     var isActive = item.status === 'active';
+    var isExcluded = item.status === 'excluded';
     var isDemo = item.monitor_source === 'demo';
     var price = isActive ? item.price : (item.ended_price !== null && item.ended_price !== undefined ? item.ended_price : item.price);
     var hitTarget = isActive && item.monitor_target_price !== null && item.monitor_target_price !== undefined && price <= Number(item.monitor_target_price);
@@ -88,6 +89,11 @@
       meta.push(item.location ? '<span>' + esc(item.location) + '</span>' : '');
       meta.push('<span>' + (item.seller_name ? esc(item.seller_name) : '卖家未知') + '</span>');
       if (item.want_count) meta.push('<span>' + fmtInt(item.want_count) + ' 人想要</span>');
+      meta.push('<span title="首次发现 ' + fmtFull(item.first_seen_at) + '">上架 ' + timeAgo(item.first_seen_at) + '</span>');
+    } else if (isExcluded) {
+      meta.push('<span class="badge muted" title="已手动排除，不计入在售，后续巡检也不会加回">已手动排除</span>');
+      meta.push('<span>' + (item.seller_name ? esc(item.seller_name) : '卖家未知') + '</span>');
+      if (item.location) meta.push('<span>' + esc(item.location) + '</span>');
       meta.push('<span title="首次发现 ' + fmtFull(item.first_seen_at) + '">上架 ' + timeAgo(item.first_seen_at) + '</span>');
     } else {
       var simulated = isDemo || item.estimated;
@@ -100,7 +106,7 @@
     var sub = '';
     if (isActive) {
       if (item.price_changed_at) sub = '<div class="lr-sub">调价于 ' + timeAgo(item.price_changed_at) + '</div>';
-    } else {
+    } else if (!isExcluded) {
       sub = '<div class="lr-sub">成交价' + (isDemo ? '（模拟）' : (item.estimated ? '（估算）' : '')) + '</div>';
     }
     var canLink = !isDemo && !!item.item_url;
@@ -120,7 +126,14 @@
           '<div class="lr-price' + (hitTarget ? ' accent' : '') + '" title="' + (hitTarget ? '已达到目标价' : '') + '">' + fmtMoney(price) + '</div>' +
           sub +
           '<div class="lr-actions">' +
-            '<button type="button" class="icon-btn star' + (item.is_favorite ? ' active' : '') + '" data-action="fav-listing" data-id="' + item.id + '" title="' + (item.is_favorite ? '取消收藏商品' : '收藏商品') + '" aria-label="收藏商品">' + icon('star') + '</button>' +
+            (isExcluded
+              ? '<button type="button" class="icon-btn" data-action="restore-listing" data-id="' + item.id + '" title="恢复到在售" aria-label="恢复到在售">' + icon('undo') + '</button>'
+              : (isActive
+                ? '<button type="button" class="icon-btn" data-action="exclude-listing" data-id="' + item.id + '" title="手动排除：从在售中移除，后续巡检不再加回" aria-label="排除该挂牌">' + icon('ban') + '</button>'
+                : '')) +
+            (isExcluded
+              ? ''
+              : '<button type="button" class="icon-btn star' + (item.is_favorite ? ' active' : '') + '" data-action="fav-listing" data-id="' + item.id + '" title="' + (item.is_favorite ? '取消收藏商品' : '收藏商品') + '" aria-label="收藏商品">' + icon('star') + '</button>') +
             (canLink ? '<a class="icon-btn" href="' + esc(item.item_url) + '" target="_blank" rel="noopener noreferrer" title="在闲鱼打开真实商品" aria-label="在闲鱼打开">' + icon('external') + '</a>' : '') +
           '</div>' +
         '</div>' +
@@ -258,6 +271,29 @@
     };
   };
 
+  Radar.listingExcludeAction = function (opts) {
+    opts = opts || {};
+    return async function (el) {
+      var id = Number(el.getAttribute('data-id'));
+      var excluded = el.getAttribute('data-action') === 'exclude-listing';
+      if (el.disabled) return;
+      el.disabled = true;
+      try {
+        var res = await Radar.api.excludeListing(id, excluded);
+        Radar.toast(
+          excluded ? '已手动排除，不再计入在售（可在「已排除」中找到并恢复）' : '已恢复到在售',
+          'success',
+          excluded ? 2600 : 1800
+        );
+        if (opts.onChange) await opts.onChange(res, el);
+      } catch (err) {
+        Radar.toast(err.message || (excluded ? '排除失败' : '恢复失败'), 'error');
+      } finally {
+        el.disabled = false;
+      }
+    };
+  };
+
   // ----------------------------------------------------------- split helper
   function splitKeywords(text) {
     var out = [];
@@ -267,6 +303,132 @@
     });
     return out;
   }
+
+  // ------------------------------------------------------- keyword chip input
+  var KEYWORD_SEP = /[,，、;；\n]+/;
+
+  function cleanKeyword(text) {
+    return String(text || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 60);
+  }
+
+  function parseKeywords(text) {
+    var out = [];
+    String(text || '').split(KEYWORD_SEP).forEach(function (part) {
+      var item = cleanKeyword(part);
+      if (item && out.indexOf(item) < 0) out.push(item);
+    });
+    return out;
+  }
+
+  function chipListHtml(items) {
+    return items.map(function (item) {
+      return '<span class="chip" data-value="' + esc(item) + '">' + esc(item) +
+        '<button type="button" class="chip-x" title="移除" aria-label="移除 ' + esc(item) + '">×</button></span>';
+    }).join('');
+  }
+
+  function chipInputHtml(id, items, placeholder) {
+    return '<div class="chip-input" id="' + esc(id) + '">' +
+      chipListHtml(items || []) +
+      '<input class="chip-entry" type="text" autocomplete="off" placeholder="' + esc(placeholder || '输入关键词后按回车或逗号添加') + '" aria-label="添加关键词">' +
+    '</div>';
+  }
+
+  function bindChipInput(el) {
+    if (!el || el._chipBound) return el;
+    el._chipBound = true;
+    var entry = el.querySelector('.chip-entry');
+    el._chipValues = Array.prototype.slice.call(el.querySelectorAll('.chip')).map(function (chip) {
+      return chip.getAttribute('data-value') || '';
+    }).filter(Boolean);
+    if (!entry) return el;
+
+    function sync() {
+      Array.prototype.slice.call(el.querySelectorAll('.chip')).forEach(function (chip) {
+        chip.parentNode.removeChild(chip);
+      });
+      entry.value = '';
+      entry.insertAdjacentHTML('beforebegin', chipListHtml(el._chipValues));
+    }
+    function add(text) {
+      var added = false;
+      parseKeywords(text).forEach(function (item) {
+        if (el._chipValues.indexOf(item) < 0) {
+          el._chipValues.push(item);
+          added = true;
+        }
+      });
+      if (added) sync();
+      return added;
+    }
+    el._chipSync = sync;
+
+    entry.addEventListener('keydown', function (event) {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Enter' || event.keyCode === 13) {
+        event.preventDefault();
+        if (!add(entry.value)) entry.value = '';
+      } else if ((event.key === 'Backspace' || event.keyCode === 8) && !entry.value && el._chipValues.length) {
+        el._chipValues.pop();
+        sync();
+        event.preventDefault();
+      }
+    });
+    entry.addEventListener('input', function () {
+      var raw = entry.value;
+      if (!KEYWORD_SEP.test(raw)) return;
+      var parts = raw.split(KEYWORD_SEP);
+      var tail = parts.pop();
+      add(parts.join(','));
+      entry.value = tail;
+    });
+    entry.addEventListener('blur', function () {
+      if (entry.value.trim()) add(entry.value);
+    });
+    el.addEventListener('click', function (event) {
+      var target = event.target;
+      var removeBtn = target && target.closest ? target.closest('.chip-x') : null;
+      if (removeBtn) {
+        var value = removeBtn.parentNode.getAttribute('data-value');
+        var index = el._chipValues.indexOf(value);
+        if (index >= 0) el._chipValues.splice(index, 1);
+        sync();
+        entry.focus();
+        return;
+      }
+      if (target !== entry) entry.focus();
+    });
+    return el;
+  }
+
+  Radar.bindChipInputs = function (root) {
+    if (!root) return;
+    Array.prototype.slice.call(root.querySelectorAll('.chip-input')).forEach(bindChipInput);
+  };
+  Radar.chipValues = function (el) {
+    if (!el) return [];
+    bindChipInput(el);
+    var out = el._chipValues.slice();
+    var entry = el.querySelector('.chip-entry');
+    if (entry && entry.value.trim()) {
+      parseKeywords(entry.value).forEach(function (item) {
+        if (out.indexOf(item) < 0) out.push(item);
+      });
+    }
+    return out;
+  };
+  Radar.setChipValues = function (el, items) {
+    if (!el) return;
+    bindChipInput(el);
+    var next = [];
+    (items || []).forEach(function (raw) {
+      parseKeywords(raw).forEach(function (item) {
+        if (next.indexOf(item) < 0) next.push(item);
+      });
+    });
+    el._chipValues = next;
+    if (el._chipSync) el._chipSync();
+  };
 
   // ----------------------------------------------------------- monitor form
   var MONITOR_TEMPLATES = [
@@ -382,8 +544,12 @@
                 return '<label class="check-chip"><input type="checkbox" name="mf-quick" value="' + f[0] + '"' + (quickSelected.indexOf(f[0]) >= 0 ? ' checked' : '') + '><span>' + esc(f[1]) + '</span></label>';
               }).join('') +
             '</div><span class="hint">直接随搜索请求发给闲鱼（quickFilter），对应网页版的 个人闲置 / 验货宝 / 验号担保 / 包邮 / 超赞鱼小铺 / 全新 / 严选 / 转卖；可多选，条件过严可能搜不到商品。</span></div>' +
-            '<div class="field full"><label for="mf-exclude">排除关键词（本地过滤）</label><input class="input sm" id="mf-exclude" placeholder="用逗号分隔，如：求购, 坏, 配件, 8G, DDR4" value="' + esc((filters.exclude_keywords || []).join(', ')) + '"><span class="hint">标题包含任意一个词就丢弃，例如排除「求购」「坏」「8G」。' + (source === 'xianyu' ? ' 保存后可在监控详情页用「AI 规则助手」审查挂牌并追加规则。' : '') + '</span></div>' +
-            '<div class="field full"><label for="mf-require">必须包含的关键词（可选，本地过滤）</label><input class="input sm" id="mf-require" placeholder="用逗号分隔，如：DDR5, 16G" value="' + esc((filters.required_keywords || []).join(', ')) + '"><span class="hint">标题必须包含其中至少一个词，留空表示不限制。</span></div>' +
+            '<div class="field full"><label>排除关键词（本地过滤）</label>' +
+              chipInputHtml('mf-exclude', filters.exclude_keywords || [], '输入关键词后按回车或逗号添加，如：求购') +
+              '<span class="hint">标题包含任意一个词就丢弃，例如排除「求购」「坏」「8G」。回车或逗号即生成胶囊，点 × 可移除。' + (source === 'xianyu' ? ' 保存后可在监控详情页用「AI 规则助手」审查挂牌并追加规则。' : '') + '</span></div>' +
+            '<div class="field full"><label>必须包含的关键词（可选，本地过滤）</label>' +
+              chipInputHtml('mf-require', filters.required_keywords || [], '输入关键词后按回车或逗号添加，如：DDR5') +
+              '<span class="hint">标题必须包含其中至少一个词，留空表示不限制。</span></div>' +
           '</div>' +
         '</details>' +
         '<div class="field full"><label for="mf-notes">备注（可选）</label><textarea class="textarea" id="mf-notes" maxlength="500" placeholder="记录监控目的、参考来源等">' + esc(m.notes || '') + '</textarea></div>' +
@@ -421,8 +587,8 @@
       enabled: dialog.querySelector('#mf-enabled').checked,
       is_favorite: dialog.querySelector('#mf-fav').checked,
       filters: {
-        required_keywords: splitKeywords(val('mf-require')),
-        exclude_keywords: splitKeywords(val('mf-exclude')),
+        required_keywords: Radar.chipValues(dialog.querySelector('#mf-require')),
+        exclude_keywords: Radar.chipValues(dialog.querySelector('#mf-exclude')),
         min_price: minPrice,
         max_price: maxPrice,
         xianyu_sort: val('mf-sort'),
@@ -508,8 +674,8 @@
     var preview = res.preview || {};
     var flagged = res.flagged_listings || [];
     var notes = res.notes || [];
-    var excludeText = (suggested.exclude_keywords || []).join(', ');
-    var requireText = (suggested.required_keywords || []).join(', ');
+    var excludeText = suggested.exclude_keywords || [];
+    var requireText = suggested.required_keywords || [];
     var minVal = merged.min_price !== null && merged.min_price !== undefined ? merged.min_price : '';
     var maxVal = merged.max_price !== null && merged.max_price !== undefined ? merged.max_price : '';
 
@@ -542,11 +708,11 @@
         (res.active_total ? '（当前在售共 ' + fmtInt(res.active_total) + ' 条）' : '') +
         (res.summary ? '<div style="margin-top:4px">' + esc(res.summary) + '</div>' : '') + '</div></div>' +
       '<div class="form-grid" style="margin-top:12px">' +
-        '<div class="field full"><label for="ai-exclude">追加排除关键词（逗号分隔）</label>' +
-          '<input class="input sm" id="ai-exclude" placeholder="例如：求购, 维修, 散热" value="' + esc(excludeText) + '">' +
-          '<span class="hint">在现有排除词后追加；标题包含任意一个词就丢弃。</span></div>' +
-        '<div class="field full"><label for="ai-require">追加必含关键词（可选，逗号分隔）</label>' +
-          '<input class="input sm" id="ai-require" placeholder="留空表示不限制" value="' + esc(requireText) + '">' +
+        '<div class="field full"><label>追加排除关键词</label>' +
+          chipInputHtml('ai-exclude', excludeText, '输入关键词后按回车或逗号添加，如：求购') +
+          '<span class="hint">在现有排除词后追加；标题包含任意一个词就丢弃。点 × 可移除不需要的建议。</span></div>' +
+        '<div class="field full"><label>追加必含关键词（可选）</label>' +
+          chipInputHtml('ai-require', requireText, '留空表示不限制') +
           '<span class="hint">标题必须包含其中至少一个词，否则丢弃；仅在需要收紧品类时使用。</span></div>' +
         '<div class="field"><label for="ai-min">最低价（元）</label><input class="input sm" id="ai-min" type="number" min="0" step="0.01" placeholder="不限" value="' + esc(minVal) + '"><span class="hint">留空或与当前一致表示不改动。</span></div>' +
         '<div class="field"><label for="ai-max">最高价（元）</label><input class="input sm" id="ai-max" type="number" min="0" step="0.01" placeholder="不限" value="' + esc(maxVal) + '"><span class="hint">留空或与当前一致表示不改动。</span></div>' +
@@ -560,6 +726,7 @@
     footEl().innerHTML =
       '<button type="button" class="btn ghost" data-modal-close>取消</button>' +
       '<button type="button" class="btn primary" id="ai-apply-btn">' + icon('check') + '<span>追加规则并应用</span></button>';
+    Radar.bindChipInputs(dialog);
 
     var applyBtn = dialog.querySelector('#ai-apply-btn');
     applyBtn.addEventListener('click', async function () {
@@ -593,8 +760,8 @@
         return;
       }
       var filters = {
-        required_keywords: mergeKeywords(current.required_keywords, splitKeywords(val('ai-require'))),
-        exclude_keywords: mergeKeywords(current.exclude_keywords, splitKeywords(val('ai-exclude'))),
+        required_keywords: mergeKeywords(current.required_keywords, Radar.chipValues(dialog.querySelector('#ai-require'))),
+        exclude_keywords: mergeKeywords(current.exclude_keywords, Radar.chipValues(dialog.querySelector('#ai-exclude'))),
         min_price: nextMin,
         max_price: nextMax,
         xianyu_sort: current.xianyu_sort || '',
@@ -651,6 +818,7 @@
       footer: '<button type="button" class="btn ghost" data-modal-close>取消</button>' +
         '<button type="button" class="btn primary" id="mf-save">' + icon('check') + '<span>' + (monitor ? '保存修改' : '保存并开始监控') + '</span></button>',
       onMount: function (dlg) {
+        Radar.bindChipInputs(dlg);
         var sourceEl = dlg.querySelector('#mf-source');
         var hintEl = dlg.querySelector('#mf-source-hint');
         function updateHint() {
@@ -671,7 +839,7 @@
             dlg.querySelector('#mf-target').value = tpl.target_price;
             dlg.querySelector('#mf-interval').value = tpl.interval_minutes;
             dlg.querySelector('#mf-pages').value = tpl.max_pages;
-            dlg.querySelector('#mf-exclude').value = tpl.exclude_keywords;
+            Radar.setChipValues(dlg.querySelector('#mf-exclude'), splitKeywords(tpl.exclude_keywords));
             dlg.querySelector('#mf-min').value = tpl.min_price;
             dlg.querySelector('#mf-max').value = tpl.max_price;
             var sortEl = dlg.querySelector('#mf-sort');

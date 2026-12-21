@@ -1,5 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 打包配置：生成单文件 Windows 分发版 dist/XianyuRadar.exe。"""
+"""PyInstaller 打包配置：生成单文件 Windows 分发版 dist/XianyuRadar.exe。
+
+console=False：双击后不出现命令行窗口，直接收敛到系统托盘（从终端启动时仍可附加控制台使用命令行参数）。
+"""
 
 from pathlib import Path
 
@@ -71,7 +74,7 @@ exe = EXE(  # noqa: F821
     upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=True,
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

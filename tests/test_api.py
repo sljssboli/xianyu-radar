@@ -13,6 +13,7 @@ def test_static_site_and_health(client):
     html = r.text
     assert "闲鱼行情雷达" in html
     assert "/static/core.js" in html and "/static/pages-main.js" in html
+    assert 'href="#/runs"' in html
 
     for path, expected in [
         ("/manifest.webmanifest", "闲鱼行情雷达"),
@@ -21,6 +22,7 @@ def test_static_site_and_health(client):
         ("/static/components.js", "monitorCard"),
         ("/static/pages-main.js", "Radar.pages.dashboard"),
         ("/static/pages-extra.js", "Radar.pages.settings"),
+        ("/static/pages-extra.js", "Radar.pages.runs"),
         ("/static/boot.js", "startChrome"),
         ("/static/styles.css", ".app-shell"),
     ]:
@@ -177,6 +179,34 @@ def test_transactions_activity_and_favorites_endpoints(client):
         assert listing["favorite_at"] is not None
         assert listing["delta_since_favorite"] == round(listing["display_price"] - listing["favorite_price"], 2)
         assert len(listing["history"]) > 0
+
+
+def test_exclude_listing_removes_from_active_and_stays_excluded(client):
+    listings = client.get("/api/monitors/1/listings?status=active&limit=5").json()
+    target = listings["items"][0]
+    before = listings["counts"]
+
+    r = client.post(f"/api/listings/{target['id']}/exclude", json={})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "excluded"
+
+    active = client.get("/api/monitors/1/listings?status=active&limit=200").json()
+    assert all(item["id"] != target["id"] for item in active["items"])
+    assert active["counts"]["active"] == before["active"] - 1
+    assert active["counts"]["sold"] == before["sold"]
+    assert active["counts"]["excluded"] == before["excluded"] + 1
+    excluded = client.get("/api/monitors/1/listings?status=excluded").json()
+    assert [item["id"] for item in excluded["items"]] == [target["id"]]
+
+    # 再次巡检仍会搜到该商品，但不会把它恢复在售
+    assert client.post("/api/monitors/1/run").status_code == 200
+    assert client.get(f"/api/listings/{target['id']}").json()["status"] == "excluded"
+
+    r = client.post(f"/api/listings/{target['id']}/exclude", json={"excluded": False})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "active"
+    assert client.get("/api/monitors/1/listings?status=active&limit=200").json()["counts"]["active"] == before["active"]
+    assert client.post("/api/listings/999999/exclude", json={}).status_code == 404
 
 
 def test_monitor_crud_favorites_run_and_delete(client):
@@ -393,7 +423,7 @@ def test_settings_and_cookie_management(client):
     r = client.get("/api/settings")
     assert r.status_code == 200
     data = r.json()
-    assert data["app"]["version"] == "1.0.6"
+    assert data["app"]["version"] == "1.0.10"
     assert "xianyu_cookie" not in data["crawler"]
     assert data["crawler"]["cookie_set"] is False
     assert data["crawler"]["cookie_source"] == "none"

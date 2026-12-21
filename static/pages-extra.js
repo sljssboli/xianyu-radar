@@ -32,6 +32,9 @@
       '<article class="fav-card" data-listing-id="' + item.id + '">' +
         '<div class="top">' +
           '<div class="title">' + titleHtml + '</div>' +
+          (isActive
+            ? '<button type="button" class="icon-btn" data-action="exclude-listing" data-id="' + item.id + '" title="手动排除：从在售中移除并取消收藏，后续巡检不再加回" aria-label="排除该挂牌">' + icon('ban') + '</button>'
+            : '') +
           '<button type="button" class="icon-btn star active" data-action="fav-listing" data-id="' + item.id + '" title="取消收藏商品" aria-label="取消收藏">' + icon('star') + '</button>' +
         '</div>' +
         '<div class="fav-prices">' +
@@ -99,13 +102,80 @@
           onChange: function (res) {
             if (!res.is_favorite && ctx.alive()) Radar.refreshRoute({ scroll: false });
           }
+        }),
+        'exclude-listing': Radar.listingExcludeAction({
+          onChange: function () {
+            if (ctx.alive()) Radar.refreshRoute({ scroll: false });
+          }
         })
       }
     );
   };
 
   // ======================================================================
-  // 买卖动态
+  // 买卖动态（成交记录）
+  // ======================================================================
+  function bindActivityBanner(ctx, bannerEl) {
+    ctx.onStatus(function (status) {
+      if (!bannerEl) return;
+      if (status.cooldown_until) {
+        bannerEl.innerHTML = '<div class="info-banner bad">' + icon('alert') +
+          '<div><strong>平台风控冷却中：</strong>还剩 ' + Radar.fmtDurationSec(status.cooldown_remaining_seconds) + '（至 ' + fmtTime(status.cooldown_until) + '）。冷却期间不会访问闲鱼，也不会重试或绕过验证。</div></div>';
+      } else if (status.paused) {
+        bannerEl.innerHTML = '<div class="info-banner warn">' + icon('pause') + '<div><strong>自动巡检已暂停：</strong>手动巡检仍可使用。</div></div>';
+      } else {
+        bannerEl.innerHTML = '';
+      }
+    });
+  }
+
+  function activityMonitorSelectHtml(monitors, monitorId) {
+    return '<select class="select sm" id="activity-monitor" style="width:auto;max-width:220px" aria-label="按监控项筛选">' +
+      '<option value="">全部监控项</option>' +
+      monitors.map(function (m) { return '<option value="' + m.id + '"' + (monitorId === Number(m.id) ? ' selected' : '') + '>' + esc(m.name) + '</option>'; }).join('') +
+    '</select>';
+  }
+
+  Radar.pages.activity = async function (ctx) {
+    var monitorsRes = await Radar.api.monitors();
+    if (!ctx.alive()) return;
+    var monitors = monitorsRes.items || [];
+    var monitorId = ctx.query.monitor ? Number(ctx.query.monitor) : null;
+    if (monitorId && !monitors.some(function (m) { return Number(m.id) === monitorId; })) monitorId = null;
+
+    ctx.root.innerHTML =
+      '<div class="stack">' +
+        '<div id="activity-banner"></div>' +
+        '<div class="card">' +
+          '<div class="toolbar mb-12">' +
+            '<div class="card-sub hide-xs" style="flex:1">巡检发现挂牌下架 / 成交后，会在这里记录成交价格</div>' +
+            activityMonitorSelectHtml(monitors, monitorId) +
+          '</div>' +
+          '<div id="activity-panel"><div class="page-loading"><span class="spinner"></span>加载中…</div></div>' +
+        '</div>' +
+      '</div>';
+
+    bindActivityBanner(ctx, ctx.root.querySelector('#activity-banner'));
+
+    var panel = ctx.root.querySelector('#activity-panel');
+    var monSelect = ctx.root.querySelector('#activity-monitor');
+    monSelect.addEventListener('change', function () {
+      Radar.setQuery({ monitor: monSelect.value || null });
+      ctx.reload();
+    });
+
+    var res = await Radar.api.activity({ limit: 100, monitor_id: monitorId || undefined });
+    if (!ctx.alive()) return;
+    var txs = res.items || [];
+    panel.innerHTML =
+      '<div class="page-head-info mb-12">最近 ' + txs.length + ' 笔成交 / 下架记录' + (monitorId ? '（已按监控项筛选）' : '') + ' · 演示数据源为模拟成交；闲鱼数据源将挂牌消失记为估算成交</div>' +
+      (txs.length
+        ? '<div>' + txs.map(function (tx) { return components.txRow(tx, { hideMonitor: !!monitorId }); }).join('') + '</div>'
+        : '<div class="empty"><div class="empty-icon">' + icon('swap') + '</div><strong>暂无成交记录</strong><span>巡检发现挂牌下架/成交后，会在这里记录成交价格。</span></div>');
+  };
+
+  // ======================================================================
+  // 巡检与日志（巡检记录 / 运行日志）
   // ======================================================================
   function logRowsHtml(items) {
     if (!items.length) {
@@ -120,8 +190,8 @@
     }).join('');
   }
 
-  Radar.pages.activity = async function (ctx) {
-    var tab = ['deals', 'runs', 'logs'].indexOf(ctx.query.tab) >= 0 ? ctx.query.tab : 'deals';
+  Radar.pages.runs = async function (ctx) {
+    var tab = ['runs', 'logs'].indexOf(ctx.query.tab) >= 0 ? ctx.query.tab : 'runs';
     var monitorsRes = await Radar.api.monitors();
     if (!ctx.alive()) return;
     var monitors = monitorsRes.items || [];
@@ -130,7 +200,6 @@
     var runFilter = ctx.query.run ? Number(ctx.query.run) : null;
 
     var tabsBar = [
-      { key: 'deals', label: '成交记录', icon: 'swap' },
       { key: 'runs', label: '巡检记录', icon: 'database' },
       { key: 'logs', label: '运行日志', icon: 'activity' }
     ].map(function (t) {
@@ -143,27 +212,13 @@
         '<div class="card">' +
           '<div class="toolbar mb-12">' +
             '<div class="tabs" style="border-bottom:none;margin-bottom:-10px;flex:1">' + tabsBar + '</div>' +
-            '<select class="select sm" id="activity-monitor" style="width:auto;max-width:220px" aria-label="按监控项筛选">' +
-              '<option value="">全部监控项</option>' +
-              monitors.map(function (m) { return '<option value="' + m.id + '"' + (monitorId === Number(m.id) ? ' selected' : '') + '>' + esc(m.name) + '</option>'; }).join('') +
-            '</select>' +
+            activityMonitorSelectHtml(monitors, monitorId) +
           '</div>' +
           '<div id="activity-panel"><div class="page-loading"><span class="spinner"></span>加载中…</div></div>' +
         '</div>' +
       '</div>';
 
-    var bannerEl = ctx.root.querySelector('#activity-banner');
-    ctx.onStatus(function (status) {
-      if (!bannerEl) return;
-      if (status.cooldown_until) {
-        bannerEl.innerHTML = '<div class="info-banner bad">' + icon('alert') +
-          '<div><strong>平台风控冷却中：</strong>还剩 ' + Radar.fmtDurationSec(status.cooldown_remaining_seconds) + '（至 ' + fmtTime(status.cooldown_until) + '）。冷却期间不会访问闲鱼，也不会重试或绕过验证。</div></div>';
-      } else if (status.paused) {
-        bannerEl.innerHTML = '<div class="info-banner warn">' + icon('pause') + '<div><strong>自动巡检已暂停：</strong>手动巡检仍可使用。</div></div>';
-      } else {
-        bannerEl.innerHTML = '';
-      }
-    });
+    bindActivityBanner(ctx, ctx.root.querySelector('#activity-banner'));
 
     var panel = ctx.root.querySelector('#activity-panel');
     var tabTimer = null;
@@ -171,7 +226,7 @@
     ctx.root.querySelectorAll('[data-act-tab]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var next = btn.getAttribute('data-act-tab');
-        Radar.setQuery({ tab: next === 'deals' ? null : next, run: null });
+        Radar.setQuery({ tab: next === 'runs' ? null : next, run: null });
         ctx.reload();
       });
     });
@@ -180,18 +235,6 @@
       Radar.setQuery({ monitor: monSelect.value || null, run: null });
       ctx.reload();
     });
-
-    // ------------------------------------------------------------- deals
-    if (tab === 'deals') {
-      var res = await Radar.api.activity({ limit: 100, monitor_id: monitorId || undefined });
-      if (!ctx.alive()) return;
-      var txs = res.items || [];
-      panel.innerHTML =
-        '<div class="page-head-info mb-12">最近 ' + txs.length + ' 笔成交 / 下架记录' + (monitorId ? '（已按监控项筛选）' : '') + ' · 演示数据源为模拟成交；闲鱼数据源将挂牌消失记为估算成交</div>' +
-        (txs.length
-          ? '<div>' + txs.map(function (tx) { return components.txRow(tx, { hideMonitor: !!monitorId }); }).join('') + '</div>'
-          : '<div class="empty"><div class="empty-icon">' + icon('swap') + '</div><strong>暂无成交记录</strong><span>巡检发现挂牌下架/成交后，会在这里记录成交价格。</span></div>');
-    }
 
     // -------------------------------------------------------------- runs
     if (tab === 'runs') {
@@ -246,7 +289,7 @@
       }
       function updateInfo(extra) {
         logsInfo.innerHTML = (runFilter ? '正在查看巡检 <b>#' + runFilter + '</b> 的日志' : '最近运行日志 · 每 4 秒自动追加新日志' + (extra ? ' · ' + extra : '')) +
-          (runFilter ? ' · <a href="#/activity?tab=logs" style="color:var(--accent);font-weight:600">查看全部实时日志</a>' : '');
+          (runFilter ? ' · <a href="#/runs?tab=logs" style="color:var(--accent);font-weight:600">查看全部实时日志</a>' : '');
       }
 
       try {

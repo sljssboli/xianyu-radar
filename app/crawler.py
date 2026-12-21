@@ -623,6 +623,7 @@ class CrawlerEngine:
         raw_seen = 0
         filtered_out = 0
         raw_sample: list[ListingDTO] = []
+        raw_prices: list[float] = []
 
         try:
             filter_summary = describe_filters(monitor.get("filters"))
@@ -668,6 +669,7 @@ class CrawlerEngine:
                 page_items = result.items
                 raw_seen += len(result.items)
                 for dto in result.items:
+                    raw_prices.append(float(dto.price))
                     if len(raw_sample) < 5:
                         raw_sample.append(dto)
                 if source.requires_network:
@@ -727,6 +729,16 @@ class CrawlerEngine:
                     ctx.log("info", f"按当前筛选规则清理 {pruned_filtered} 条不再符合条件的旧挂牌")
             monitor = latest_monitor
             complete = error_kind is None and not last_has_more
+
+            # 结果数超过翻页上限时无法遍历全部结果，但对价格排序的搜索，扫描窗口已覆盖一段完整的
+            # 价格区间：落在该区间内却未出现的挂牌可安全判定为已成交/下架。
+            price_window: tuple[str, float] | None = None
+            if error_kind is None and not complete and source.requires_network and raw_prices:
+                sort_key = normalize_xianyu_sort((monitor.get("filters") or {}).get("xianyu_sort"))
+                if sort_key == "price_asc":
+                    price_window = ("asc", max(raw_prices))
+                elif sort_key == "price_desc":
+                    price_window = ("desc", min(raw_prices))
 
             if error_kind is None and not items_list:
                 complete = False
@@ -788,6 +800,7 @@ class CrawlerEngine:
                         complete=complete,
                         now=finished_at,
                         estimated=not source.requires_network,
+                        price_window=price_window,
                     )
                     snapshot = repository.create_snapshot(
                         conn,
@@ -842,6 +855,8 @@ class CrawlerEngine:
                 "filtered_out": filtered_out,
                 "pruned_filtered": pruned_filtered,
             }
+            if price_window is not None:
+                details["price_window"] = {"direction": price_window[0], "boundary": price_window[1]}
             if cooldown_until is not None:
                 details["cooldown_until"] = to_iso(cooldown_until)
             if applied is not None:

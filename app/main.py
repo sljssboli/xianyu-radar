@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import json
+import logging
+import logging.handlers
 import os
+import socket
 import sys
 import threading
 import time
@@ -14,6 +18,8 @@ from .api import create_app, lan_urls
 from .config import APP_NAME, APP_SUBTITLE, VERSION, get_settings
 from .tray import start_tray, tray_supported
 
+logger = logging.getLogger("xianyu_radar.main")
+
 
 def _safe_write(text: str) -> None:
     stream = sys.stdout
@@ -24,6 +30,91 @@ def _safe_write(text: str) -> None:
         stream.flush()
     except Exception:
         pass
+
+
+def _attach_parent_console() -> None:
+    """无控制台的分发版 exe 从终端启动时附加到父控制台；双击启动则保持无窗口。"""
+    if sys.platform != "win32" or (sys.stdout is not None and sys.stderr is not None):
+        return
+    try:
+        import ctypes
+
+        ATTACH_PARENT_PROCESS = -1
+        if not ctypes.windll.kernel32.AttachConsole(ATTACH_PARENT_PROCESS):
+            return
+        for name in ("stdout", "stderr"):
+            if getattr(sys, name) is None:
+                setattr(sys, name, open("CONOUT$", "w", encoding="utf-8", errors="replace"))
+    except Exception:
+        pass
+
+
+def _ensure_stdio() -> None:
+    """彻底无控制台时把 stdout/stderr 指向空设备，避免第三方 print 因 None 报错。"""
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:
+            try:
+                setattr(sys, name, open(os.devnull, "w", encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
+
+
+def _configure_file_logging(log_path: Path) -> bool:
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    except OSError:
+        return False
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+    return True
+
+
+def _show_error(message: str) -> None:
+    """无控制台的分发版出错时用系统弹窗提示，避免点击后毫无反应。"""
+    if sys.platform != "win32" or sys.stderr is not None:
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, message, f"{APP_NAME} v{VERSION}", 0x10)
+    except Exception:
+        pass
+
+
+def _should_open_browser(frozen: bool, no_browser: bool) -> bool:
+    browser_env = os.environ.get("XY_OPEN_BROWSER", "").strip().lower()
+    if browser_env in {"1", "true", "yes", "on"}:
+        open_browser = True
+    elif browser_env in {"0", "false", "no", "off"}:
+        open_browser = False
+    else:
+        open_browser = frozen
+    if no_browser:
+        open_browser = False
+    return open_browser
+
+
+def _port_listening(host: str, port: int) -> bool:
+    target = "127.0.0.1" if host in {"", "0.0.0.0", "::"} else host
+    try:
+        with socket.create_connection((target, port), timeout=0.8):
+            return True
+    except OSError:
+        return False
+
+
+def _probe_running_instance(url: str) -> bool:
+    try:
+        with urllib.request.urlopen(url + "/api/health", timeout=1.5) as response:
+            if response.status != 200:
+                return False
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:
+        return False
+    return bool(payload.get("ok")) and payload.get("app") == APP_NAME
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -58,6 +149,8 @@ def _open_browser_when_ready(url: str, timeout: float = 25.0) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _attach_parent_console()
+    _ensure_stdio()
     args = build_parser().parse_args(argv)
     settings = get_settings()
     updates: dict[str, object] = {}
@@ -73,27 +166,39 @@ def main(argv: list[str] | None = None) -> int:
     settings.data_dir.mkdir(parents=True, exist_ok=True)
 
     frozen = bool(getattr(sys, "frozen", False))
-    browser_env = os.environ.get("XY_OPEN_BROWSER", "").strip().lower()
-    if browser_env in {"1", "true", "yes", "on"}:
-        open_browser = True
-    elif browser_env in {"0", "false", "no", "off"}:
-        open_browser = False
-    else:
-        open_browser = frozen and sys.stdout is not None
-    if args.no_browser:
-        open_browser = False
+    open_browser = _should_open_browser(frozen, args.no_browser)
+
+    local_url = f"http://127.0.0.1:{settings.port}"
+
+    if frozen:
+        # 分发版没有控制台，日志落盘便于排查问题
+        _configure_file_logging(settings.data_dir / "xianyu_radar.log")
+
+    if _port_listening(settings.host, settings.port):
+        if _probe_running_instance(local_url):
+            _safe_write(f"{APP_NAME} v{VERSION} 已在运行：{local_url}")
+            if open_browser:
+                try:
+                    webbrowser.open(local_url)
+                except Exception:
+                    pass
+            return 0
+        message = f"端口 {settings.port} 已被其他程序占用，{APP_NAME} 无法启动。\n可用 --port 指定其他端口，或关闭占用该端口的程序后重试。"
+        _safe_write(message)
+        _show_error(message)
+        return 1
 
     app = create_app(settings, start_scheduler=not args.no_scheduler)
 
     import uvicorn
 
-    local_url = f"http://127.0.0.1:{settings.port}"
     config = uvicorn.Config(
         app,
         host=settings.host,
         port=settings.port,
         log_level=settings.log_level,
         access_log=False,
+        log_config=None if frozen else uvicorn.config.LOGGING_CONFIG,
     )
     server = uvicorn.Server(config)
 

@@ -210,7 +210,7 @@
     }
     var tab = ['chart', 'listings', 'deals', 'frequency', 'runs'].indexOf(ctx.query.tab) >= 0 ? ctx.query.tab : 'chart';
     var range = ['24h', '7d', '30d', 'all'].indexOf(ctx.query.range) >= 0 ? ctx.query.range : '7d';
-    var listStatus = ['active', 'sold', 'all'].indexOf(ctx.query.status) >= 0 ? ctx.query.status : 'active';
+    var listStatus = ['active', 'sold', 'excluded', 'all'].indexOf(ctx.query.status) >= 0 ? ctx.query.status : 'active';
     var listSort = ['price_asc', 'price_desc', 'newest', 'want', 'first_seen'].indexOf(ctx.query.sort) >= 0 ? ctx.query.sort : 'price_asc';
     var listFav = ctx.query.fav === '1';
     var LIST_LIMIT = 30;
@@ -424,6 +424,7 @@
             '<div class="segmented">' +
               '<button type="button" class="' + (listStatus === 'active' ? 'active' : '') + '" data-status="active">在售 ' + fmtInt(m.counts.active) + '</button>' +
               '<button type="button" class="' + (listStatus === 'sold' ? 'active' : '') + '" data-status="sold">已成交 ' + fmtInt(m.counts.sold) + '</button>' +
+              (m.counts.excluded ? '<button type="button" class="' + (listStatus === 'excluded' ? 'active' : '') + '" data-status="excluded">已排除 ' + fmtInt(m.counts.excluded) + '</button>' : '') +
               '<button type="button" class="' + (listStatus === 'all' ? 'active' : '') + '" data-status="all">全部</button>' +
             '</div>' +
             '<div class="grow"></div>' +
@@ -750,6 +751,16 @@
         onChange: async function () {
           if (!ctx.alive()) return;
           if (tab === 'listings' && listFav) Radar.refreshRoute({ scroll: false });
+        }
+      }),
+      'exclude-listing': Radar.listingExcludeAction({
+        onChange: async function () {
+          if (ctx.alive()) await Radar.refreshRoute({ scroll: false });
+        }
+      }),
+      'restore-listing': Radar.listingExcludeAction({
+        onChange: async function () {
+          if (ctx.alive()) await Radar.refreshRoute({ scroll: false });
         }
       })
     });

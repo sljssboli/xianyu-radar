@@ -29,8 +29,8 @@ DEFAULT_CRAWLER_SETTINGS: dict[str, Any] = {
     "active_start": "07:30",
     "active_end": "23:30",
     "daily_request_limit": 240,
-    "long_break_every": 5,
-    "long_break_minutes": 12,
+    "long_break_every": 20,
+    "long_break_minutes": 2,
     "session_rotate_after": 40,
     "warmup_enabled": True,
     "block_cooldown_minutes": 45,
@@ -40,6 +40,28 @@ DEFAULT_CRAWLER_SETTINGS: dict[str, Any] = {
 }
 
 
+LEGACY_LONG_BREAK = {"long_break_every": 5, "long_break_minutes": 12}
+MIGRATION_STATE_KEY = "crawler_settings_migrations"
+LONG_BREAK_MIGRATION = "long_break_pacing_v2"
+
+
+def _migrate_long_break_defaults(db: Database, merged: dict[str, Any], stored: Any) -> None:
+    """旧默认值（5 次 / 12 分钟）的长休息过长，一次性迁移到新默认；用户自定义的值不受影响。"""
+    if not isinstance(stored, dict):
+        return
+    if not all(merged.get(key) == value for key, value in LEGACY_LONG_BREAK.items()):
+        return
+    applied = db.get_runtime_state(MIGRATION_STATE_KEY, [])
+    applied = list(applied) if isinstance(applied, list) else []
+    if LONG_BREAK_MIGRATION in applied:
+        return
+    merged["long_break_every"] = DEFAULT_CRAWLER_SETTINGS["long_break_every"]
+    merged["long_break_minutes"] = DEFAULT_CRAWLER_SETTINGS["long_break_minutes"]
+    db.set_setting(CRAWLER_KEY, merged)
+    applied.append(LONG_BREAK_MIGRATION)
+    db.set_runtime_state(MIGRATION_STATE_KEY, applied)
+
+
 def load_crawler_settings(db: Database) -> dict[str, Any]:
     stored = db.get_setting(CRAWLER_KEY, {})
     merged = dict(DEFAULT_CRAWLER_SETTINGS)
@@ -47,6 +69,7 @@ def load_crawler_settings(db: Database) -> dict[str, Any]:
         for key, value in stored.items():
             if key in merged:
                 merged[key] = value
+    _migrate_long_break_defaults(db, merged, stored)
     return merged
 
 

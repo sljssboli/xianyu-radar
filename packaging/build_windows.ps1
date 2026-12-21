@@ -8,13 +8,13 @@
         powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1 -Zip
 
     产物：
-        dist\XianyuRadar.exe                 单文件可执行程序（双击运行，自动打开浏览器）
+        dist\XianyuRadar.exe                 单文件可执行程序（双击直接收敛到系统托盘，无命令行窗口，自动打开浏览器）
         dist\XianyuRadar-Windows-x64.zip     加 -Zip 时生成的分发压缩包
 #>
 param(
     [switch]$SkipTests,
     [switch]$Zip,
-    [string]$Version = "1.0.6"
+    [string]$Version = "1.0.10"
 )
 
 $ErrorActionPreference = "Stop"

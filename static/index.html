@@ -14,13 +14,15 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/static/icons/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
-  <link rel="stylesheet" href="/static/styles.css?v=1.0.6">
+  <link rel="stylesheet" href="/static/styles.css?v=1.0.10">
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
     <symbol id="i-dashboard" viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.6"/></symbol>
     <symbol id="i-radar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><path d="M12 12l6.4-6.4"/></symbol>
     <symbol id="i-star" viewBox="0 0 24 24"><polygon points="12 2.8 14.9 8.7 21.4 9.6 16.7 14.2 17.8 20.7 12 17.6 6.2 20.7 7.3 14.2 2.6 9.6 9.1 8.7 12 2.8"/></symbol>
+    <symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></symbol>
+    <symbol id="i-undo" viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></symbol>
     <symbol id="i-activity" viewBox="0 0 24 24"><polyline points="3 12 7 12 9.5 5 14 19 16.5 12 21 12"/></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><line x1="4" y1="6" x2="7" y2="6"/><line x1="11" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2"/><line x1="4" y1="12" x2="13" y2="12"/><line x1="17" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2"/><line x1="4" y1="18" x2="6" y2="18"/><line x1="10" y1="18" x2="20" y2="18"/><circle cx="8" cy="18" r="2"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.2L4 8.5"/><polyline points="4 4 4 8.5 8.5 8.5"/><path d="M4 13a8 8 0 0 0 14.3 4.2L20 15.5"/><polyline points="20 20 20 15.5 15.5 15.5"/></symbol>
@@ -67,7 +69,8 @@
         <a class="nav-item" href="#/dashboard" data-nav="dashboard"><svg class="icon"><use href="#i-dashboard"/></svg><span>总览</span></a>
         <a class="nav-item" href="#/monitors" data-nav="monitors"><svg class="icon"><use href="#i-radar"/></svg><span>监控项</span></a>
         <a class="nav-item" href="#/favorites" data-nav="favorites"><svg class="icon"><use href="#i-star"/></svg><span>收藏夹</span></a>
-        <a class="nav-item" href="#/activity" data-nav="activity"><svg class="icon"><use href="#i-activity"/></svg><span>买卖动态</span></a>
+        <a class="nav-item" href="#/activity" data-nav="activity"><svg class="icon"><use href="#i-swap"/></svg><span>买卖动态</span></a>
+        <a class="nav-item" href="#/runs" data-nav="runs"><svg class="icon"><use href="#i-activity"/></svg><span>巡检与日志</span></a>
         <a class="nav-item" href="#/settings" data-nav="settings"><svg class="icon"><use href="#i-settings"/></svg><span>设置</span></a>
       </nav>
       <div class="sidebar-card" id="sidebar-status">
@@ -103,17 +106,18 @@
     <a class="bn-item" href="#/dashboard" data-nav="dashboard"><svg class="icon"><use href="#i-dashboard"/></svg><span>总览</span></a>
     <a class="bn-item" href="#/monitors" data-nav="monitors"><svg class="icon"><use href="#i-radar"/></svg><span>监控</span></a>
     <a class="bn-item" href="#/favorites" data-nav="favorites"><svg class="icon"><use href="#i-star"/></svg><span>收藏</span></a>
-    <a class="bn-item" href="#/activity" data-nav="activity"><svg class="icon"><use href="#i-activity"/></svg><span>动态</span></a>
+    <a class="bn-item" href="#/activity" data-nav="activity"><svg class="icon"><use href="#i-swap"/></svg><span>动态</span></a>
+    <a class="bn-item" href="#/runs" data-nav="runs"><svg class="icon"><use href="#i-activity"/></svg><span>巡检</span></a>
     <a class="bn-item" href="#/settings" data-nav="settings"><svg class="icon"><use href="#i-settings"/></svg><span>设置</span></a>
   </nav>
 
   <div id="modal-root"></div>
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
-  <script src="/static/charts.js?v=1.0.6"></script>
-  <script src="/static/core.js?v=1.0.6"></script>
-  <script src="/static/components.js?v=1.0.6"></script>
-  <script src="/static/pages-main.js?v=1.0.6"></script>
-  <script src="/static/pages-extra.js?v=1.0.6"></script>
-  <script src="/static/boot.js?v=1.0.6"></script>
+  <script src="/static/charts.js?v=1.0.10"></script>
+  <script src="/static/core.js?v=1.0.10"></script>
+  <script src="/static/components.js?v=1.0.10"></script>
+  <script src="/static/pages-main.js?v=1.0.10"></script>
+  <script src="/static/pages-extra.js?v=1.0.10"></script>
+  <script src="/static/boot.js?v=1.0.10"></script>
 </body>
 </html>

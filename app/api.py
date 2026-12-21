@@ -142,6 +142,10 @@ class FavoriteBody(BaseModel):
     favorite: bool | None = None
 
 
+class ExcludeBody(BaseModel):
+    excluded: bool = True
+
+
 class PauseBody(BaseModel):
     paused: bool
 
@@ -715,7 +719,7 @@ def create_app(
     def monitor_listings(
         monitor_id: int,
         request: Request,
-        status: str = Query("active", pattern="^(active|sold|all)$"),
+        status: str = Query("active", pattern="^(active|sold|excluded|all)$"),
         sort: str = Query("price_asc", pattern="^(price_asc|price_desc|newest|want|first_seen)$"),
         favorite: bool = False,
         q: str = "",
@@ -769,6 +773,16 @@ def create_app(
         with database.session() as conn:
             result = repository.toggle_listing_favorite(conn, listing_id, payload.favorite, _now())
             if result is None:
+                raise _not_found_listing(listing_id)
+            listing = repository.get_listing(conn, listing_id)
+        assert listing is not None
+        return listing
+
+    @app.post("/api/listings/{listing_id}/exclude")
+    def exclude_listing(listing_id: int, payload: ExcludeBody, request: Request) -> dict[str, Any]:
+        database = _db(request)
+        with database.session() as conn:
+            if not repository.set_listing_excluded(conn, listing_id, payload.excluded):
                 raise _not_found_listing(listing_id)
             listing = repository.get_listing(conn, listing_id)
         assert listing is not None
