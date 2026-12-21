@@ -391,6 +391,16 @@ class CrawlerEngine:
         except Exception:
             return None
 
+    async def clear_cooldown(self, *, reason: str = "已手动解除风控冷却") -> dict[str, Any]:
+        until = self._cooldown_until()
+        self.db.set_runtime_state("cooldown_until", None)
+        for source in self.sources.values():
+            if source.requires_network:
+                await source.close()
+        if until is not None:
+            self.log("warn", f"{reason}：已关闭旧会话，下次巡检会重新预热并访问闲鱼")
+        return self.status()
+
     async def _clear_expired_cooldown(self, now: datetime) -> None:
         until = self._cooldown_until()
         if until is None or now < until:

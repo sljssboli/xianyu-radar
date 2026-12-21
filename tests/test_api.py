@@ -518,6 +518,22 @@ def test_crawler_endpoints_and_demo_reset(client):
     assert client.get(f"/api/monitors/{extra['id']}").status_code == 404
 
 
+def test_clear_cooldown_endpoint(client, db):
+    db.set_runtime_state("cooldown_until", "2099-01-01T00:00:00+08:00")
+    status = client.get("/api/crawler/status").json()
+    assert status["cooldown_until"] is not None
+    assert status["cooldown_remaining_seconds"] > 0
+
+    r = client.post("/api/crawler/clear-cooldown")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["cooldown_until"] is None
+    assert body["cooldown_remaining_seconds"] == 0
+    assert client.get("/api/crawler/status").json()["cooldown_until"] is None
+    logs = client.get("/api/logs?limit=20").json()["items"]
+    assert any("解除风控冷却" in log["message"] for log in logs)
+
+
 def test_import_cookie_from_extension_and_curl(client):
     secret_cookie = "t=secret-token-value; _m_h5_tk=mock_tk_12345; cookie2=secret-cookie2"
     curl_text = (

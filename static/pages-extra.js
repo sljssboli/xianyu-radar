@@ -443,7 +443,8 @@
     var sess = status.source_session;
     var last = status.last_run;
     var cooldownText = status.cooldown_until
-      ? '<span style="color:var(--bad);font-weight:650">冷却中 · 剩余 ' + Radar.fmtDurationSec(status.cooldown_remaining_seconds) + '（至 ' + fmtTime(status.cooldown_until) + '）</span>'
+      ? '<span style="color:var(--bad);font-weight:650">冷却中 · 剩余 ' + Radar.fmtDurationSec(status.cooldown_remaining_seconds) + '（至 ' + fmtTime(status.cooldown_until) + '）</span> ' +
+        '<button type="button" class="btn ghost sm" data-action="clear-cooldown" title="清除本地冷却计时并关闭会话；平台侧风控仍可能再次返回校验">解除冷却</button>'
       : '无';
     var schedText = !status.scheduler_running ? '未运行' : (status.paused ? '运行中 · 已暂停' : (status.scheduler_enabled ? '运行中' : '已关闭'));
     var kv = [
@@ -681,6 +682,21 @@
     }
 
     var actions = {
+      'clear-cooldown': async function (el) {
+        if (el.disabled) return;
+        el.disabled = true;
+        try {
+          var st = await Radar.api.clearCooldown();
+          Radar.state.status = st;
+          Radar.updateChrome(st);
+          if (statusBody) statusBody.innerHTML = statusCardHtml(st);
+          Radar.toast('已解除风控冷却，可立即重新巡检；若平台风控仍生效会再次触发校验并重新进入冷却', 'success', 5000);
+        } catch (err) {
+          Radar.toast(err.message || '解除冷却失败', 'error', 5000);
+        } finally {
+          el.disabled = false;
+        }
+      },
       'tick': async function (el) {
         if (el.disabled) return;
         var orig = el.innerHTML;

@@ -232,6 +232,11 @@ def _ret_text(payload: dict[str, Any]) -> str:
     return str(ret or "")
 
 
+def _describe_network_error(exc: httpx.HTTPError) -> str:
+    detail = str(exc).strip() or repr(exc)
+    return f"{type(exc).__name__}: {detail}"
+
+
 def friendly_challenge_reason(ret_text: str) -> str:
     lower = (ret_text or "").lower()
     if "rgv587" in lower:
@@ -380,12 +385,20 @@ class XianyuSource(BaseSource):
             await self.close()
             await self._ensure_client(cookie, ctx.log)
 
+    async def _reopen_session(self, ctx: CrawlContext, reason: str) -> None:
+        ctx.log("warn", f"{reason}，关闭旧会话并重新建立")
+        await self.close()
+        await self._ensure_client(ctx.cookie, ctx.log)
+
     async def _warmup(self, ctx: CrawlContext) -> None:
         if self._warmed or not ctx.settings.get("warmup_enabled", True) or self._client is None:
             return
         ctx.log("info", "会话预热：先浏览闲鱼首页，避免直接请求搜索接口")
         await self._before_request(ctx, "homepage")
-        response = await self._client.get(HOME_URL)
+        try:
+            response = await self._client.get(HOME_URL)
+        except httpx.HTTPError as exc:
+            raise SourceError(f"访问闲鱼首页失败：{_describe_network_error(exc)}") from exc
         if response.status_code in (403, 429):
             raise ChallengeDetected(
                 f"首页返回 HTTP {response.status_code}，已停止访问",
@@ -484,10 +497,18 @@ class XianyuSource(BaseSource):
             return await self._client.get(MTOP_URL, params=params, headers=headers)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             delay = self._rng.uniform(2.0, 4.5)
-            ctx.log("warn", f"网络波动（{type(exc).__name__}），{delay:.1f} 秒后重试当前页一次")
+            ctx.log(
+                "warn",
+                f"网络波动（{_describe_network_error(exc)}），{delay:.1f} 秒后重建会话并重试当前页一次",
+            )
             await ctx.sleep(delay)
+            await self._reopen_session(ctx, "搜索请求连接失败")
+            await self._warmup(ctx)
             await self._before_request(ctx, f"search page={page} retry")
-            return await self._client.get(MTOP_URL, params=params, headers=headers)
+            try:
+                return await self._client.get(MTOP_URL, params=params, headers=headers)
+            except (httpx.TimeoutException, httpx.TransportError) as retry_exc:
+                raise SourceError(f"请求闲鱼失败：{_describe_network_error(retry_exc)}") from retry_exc
 
     @staticmethod
     def _challenge_from_data(payload: dict[str, Any]) -> str | None:
@@ -578,7 +599,7 @@ class XianyuSource(BaseSource):
             try:
                 response = await self._mtop_call(ctx, monitor, page, token)
             except httpx.HTTPError as exc:
-                raise SourceError(f"请求闲鱼失败：{type(exc).__name__}") from exc
+                raise SourceError(f"请求闲鱼失败：{_describe_network_error(exc)}") from exc
 
             if response.status_code in (403, 429):
                 reason = f"搜索接口返回 HTTP {response.status_code}，疑似触发访问限制"

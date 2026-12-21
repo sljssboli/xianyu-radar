@@ -169,6 +169,33 @@
   };
 
   // -------------------------------------------------------- shared actions
+  Radar.runMonitorInBackground = function (id, opts) {
+    opts = opts || {};
+    Radar.toast(opts.firstRun ? '正在后台执行首次巡检…' : '正在后台巡检…', 'info', 2600);
+    Radar.api.runMonitor(id).then(function (res) {
+      var run = res.run || {};
+      if (res.crawler) {
+        Radar.state.status = res.crawler;
+        Radar.updateChrome(res.crawler);
+      }
+      if (run.status === 'success') {
+        var parts = ['「' + (run.monitor_name || '监控项') + '」' + (opts.firstRun ? '首次巡检完成' : '巡检完成'), '在售 ' + run.items_found + ' 条'];
+        if (run.price_changes) parts.push('调价 ' + run.price_changes + ' 条');
+        if (run.ended_items) parts.push('成交/下架 ' + run.ended_items + ' 条');
+        Radar.toast(parts.join('，'), 'success', 3600);
+      } else if (run.status === 'blocked') {
+        Radar.toast((run.message || '巡检触发风控') + '（已进入冷却，不会重试或绕过验证）', 'warn', 7000);
+      } else if (run.status === 'skipped' || run.status === 'partial') {
+        Radar.toast(run.message || '巡检未完成', 'warn', 5500);
+      } else {
+        Radar.toast(run.message || '巡检失败', 'error', 6000);
+      }
+      if (location.hash === '#/monitors/' + id) Radar.refreshRoute({ scroll: false });
+    }).catch(function (err) {
+      Radar.toast(err.message || '巡检失败', 'error', 6000);
+    });
+  };
+
   Radar.monitorActions = function (ctx, opts) {
     opts = opts || {};
     function refresh() {
@@ -876,7 +903,8 @@
             if (monitor) {
               result = await Radar.api.updateMonitor(monitor.id, payload);
             } else {
-              payload.run_now = dlg.querySelector('#mf-run') ? dlg.querySelector('#mf-run').checked : true;
+              var runWanted = dlg.querySelector('#mf-run') ? dlg.querySelector('#mf-run').checked : true;
+              payload.run_now = false;  // 巡检放到后台执行，避免保存请求被长巡检阻塞
               result = await Radar.api.createMonitor(payload);
             }
             Radar.closeModal();
@@ -884,22 +912,12 @@
               Radar.toast('已保存监控项修改', 'success', 2000);
               await Radar.refreshRoute({ scroll: false });
             } else {
-              var run = result.initial_run;
-              if (run && run.status === 'success') {
-                Radar.toast('已创建并完成首次巡检：在售 ' + run.items_found + ' 条', 'success', 3000);
-              } else if (run && run.status === 'skipped') {
-                Radar.toast('已创建；首次巡检已跳过：' + run.message, 'warn', 6500);
-              } else if (run && run.status === 'blocked') {
-                Radar.toast('已创建；首次巡检触发风控：' + run.message, 'warn', 7000);
-              } else if (result.run_error) {
-                Radar.toast('已创建，但首次巡检未执行：' + result.run_error, 'warn', 6500);
-              } else {
-                Radar.toast('已新增监控项', 'success', 2000);
-              }
+              Radar.toast('已新增监控项', 'success', 2000);
               if (result.data_reset) Radar.toast('数据源已变更，旧行情数据已清空', 'info', 3000);
               var targetHash = '#/monitors/' + result.id;
               if (location.hash !== targetHash) location.hash = targetHash;
               else await Radar.refreshRoute({ scroll: false });
+              if (runWanted) Radar.runMonitorInBackground(result.id, { firstRun: true });
             }
           } catch (err) {
             saveBtn.disabled = false;

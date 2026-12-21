@@ -196,6 +196,31 @@ def test_real_source_pacing_challenge_cooldown_and_recovery(app_settings, db):
     assert any("冷却结束" in message for message in logs)
 
 
+def test_clear_cooldown_closes_session_and_allows_immediate_run(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock)
+    source = ScriptedSource([ChallengeDetected("触发平台风控校验（RGV587），需要人工验证")])
+    engine, _sleeps = make_engine(db, app_settings, clock, source)
+
+    blocked = run(engine.run_monitor(monitor["id"]))
+    assert blocked["status"] == "blocked"
+    with pytest.raises(CrawlerCooldown):
+        run(engine.run_monitor(monitor["id"]))
+    assert source.calls == [1]
+
+    status = run(engine.clear_cooldown())
+    assert status["cooldown_until"] is None
+    assert status["cooldown_remaining_seconds"] == 0
+    assert source.closed == 2  # 触发风控时关闭一次 + 解除冷却时再关闭一次
+
+    retried = run(engine.run_monitor(monitor["id"]))
+    assert retried["status"] == "blocked"
+    assert source.calls == [1, 1]
+    with db.session() as conn:
+        logs = [row["message"] for row in repository.get_logs(conn, limit=100)]
+    assert any("解除风控冷却" in message for message in logs)
+
+
 def test_partial_pages_are_saved_when_second_page_hits_challenge(app_settings, db):
     clock = FakeClock()
     monitor = create_fake_monitor(db, clock, max_pages=3)

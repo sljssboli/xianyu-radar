@@ -17,7 +17,8 @@
         : '';
       html += '<div class="info-banner bad">' + icon('alert') +
         '<div><strong>平台风控冷却中：</strong>还剩 ' + Radar.fmtDurationSec(crawler.cooldown_remaining_seconds) + '（至 ' + fmtTime(crawler.cooldown_until) +
-        '）。冷却期间不会向闲鱼发起任何请求，也不会重试或绕过验证；演示数据源仍可正常巡检。' + cooldownLogLink + ' <a href="#/settings" style="text-decoration:underline">查看设置</a></div></div>';
+        '）。冷却期间不会向闲鱼发起任何请求，也不会重试或绕过验证；演示数据源仍可正常巡检。' + cooldownLogLink + ' <a href="#/settings" style="text-decoration:underline">查看设置</a> ' +
+        '<button type="button" class="btn ghost sm" data-action="clear-cooldown" title="清除本地冷却计时并关闭会话；平台侧风控仍可能再次返回校验">解除冷却</button></div></div>';
     } else if (crawler.paused) {
       html += '<div class="info-banner warn">' + icon('pause') +
         '<div><strong>自动巡检已暂停：</strong>调度器不会自动执行到期任务，手动巡检仍可使用。 <a href="#/settings" style="text-decoration:underline">前往设置恢复</a></div></div>';
@@ -116,7 +117,23 @@
 
     Radar.currentActions = Object.assign(
       Radar.monitorActions(ctx),
-      { 'fav-listing': Radar.listingFavoriteAction({ onChange: function () { if (ctx.alive()) Radar.refreshRoute({ scroll: false }); } }) }
+      {
+        'fav-listing': Radar.listingFavoriteAction({ onChange: function () { if (ctx.alive()) Radar.refreshRoute({ scroll: false }); } }),
+        'clear-cooldown': async function (el) {
+          if (el.disabled) return;
+          el.disabled = true;
+          try {
+            var st = await Radar.api.clearCooldown();
+            Radar.updateChrome(st);
+            if (ctx.alive()) Radar.refreshRoute({ scroll: false });
+            Radar.toast('已解除风控冷却，可立即重新巡检；若平台风控仍生效会再次触发校验并重新进入冷却', 'success', 5000);
+          } catch (err) {
+            Radar.toast(err.message || '解除冷却失败', 'error', 5000);
+          } finally {
+            el.disabled = false;
+          }
+        }
+      }
     );
   };
 

@@ -816,6 +816,10 @@ def create_app(
         crawler.log("info", "已暂停自动巡检调度（手动巡检仍可执行）" if payload.paused else "已恢复自动巡检调度")
         return crawler.status()
 
+    @app.post("/api/crawler/clear-cooldown")
+    async def crawler_clear_cooldown(request: Request) -> dict[str, Any]:
+        return await _engine(request).clear_cooldown()
+
     @app.post("/api/crawler/tick")
     async def crawler_tick(request: Request) -> dict[str, Any]:
         crawler = _engine(request)

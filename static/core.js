@@ -268,6 +268,7 @@
     crawlerStatus: function () { return request('GET', '/api/crawler/status'); },
     pause: function (paused) { return request('POST', '/api/crawler/pause', { paused: !!paused }); },
     tick: function () { return request('POST', '/api/crawler/tick'); },
+    clearCooldown: function () { return request('POST', '/api/crawler/clear-cooldown'); },
     runs: function (params) { return request('GET', '/api/runs' + buildQuery(params)); },
     logs: function (params) { return request('GET', '/api/logs' + buildQuery(params)); },
     settings: function () { return request('GET', '/api/settings'); },

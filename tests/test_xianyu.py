@@ -280,6 +280,50 @@ def test_fetch_page_retries_once_after_token_empty():
     assert len(requests) == 3  # 首页预热 + 两次搜索请求
 
 
+def test_fetch_page_rebuilds_session_after_connect_error():
+    state = {"mtop_calls": 0, "home_calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "www.goofish.com":
+            state["home_calls"] += 1
+            return httpx.Response(200, text="<html><title>闲鱼</title></html>")
+        state["mtop_calls"] += 1
+        if state["mtop_calls"] == 1:
+            raise httpx.ConnectError("connection refused")
+        return httpx.Response(200, json=_success_payload())
+
+    source = _make_source(handler)
+    ctx, logs, sleeps, _requests = _context()
+    page = _run_fetch(source, ctx)
+    assert len(page.items) == 2
+    assert state["mtop_calls"] == 2
+    assert state["home_calls"] == 2  # 重建会话后重新预热首页
+    info = source.session_info()
+    assert info["session_seq"] == 2
+    assert info["warmed"] is True
+    assert sleeps
+    assert any("重建会话" in msg for _lvl, msg in logs)
+    assert any("ConnectError" in msg and "connection refused" in msg for _lvl, msg in logs)
+
+
+def test_fetch_page_connect_error_reports_underlying_reason():
+    calls = {"mtop": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "www.goofish.com":
+            return httpx.Response(200, text="<html>ok</html>")
+        calls["mtop"] += 1
+        raise httpx.ConnectError("[WinError 10061] connection refused")
+
+    source = _make_source(handler)
+    ctx, _logs, _sleeps, _requests = _context()
+    with pytest.raises(SourceError) as exc:
+        _run_fetch(source, ctx)
+    assert calls["mtop"] == 2
+    assert "ConnectError" in str(exc.value)
+    assert "10061" in str(exc.value)
+
+
 def test_fetch_page_missing_cookie_is_sent_as_challenge_after_failed_retry():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "www.goofish.com":
