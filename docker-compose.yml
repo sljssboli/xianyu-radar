@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: xianyu-radar:1.0.10
+    image: xianyu-radar:1.0.11
     container_name: xianyu-radar
     restart: unless-stopped
     ports:

@@ -202,6 +202,10 @@ class AISuggestBody(BaseModel):
     listing_ids: list[int] = Field(default_factory=list, max_length=200)
 
 
+class RecheckEndedBody(BaseModel):
+    limit: int = Field(default=20, ge=1, le=100)
+
+
 class CrawlerSettingsUpdate(BaseModel):
     default_source: Literal["demo", "xianyu"] | None = None
     scheduler_enabled: bool | None = None
@@ -703,6 +707,15 @@ def create_app(
         run = await crawler.run_monitor(monitor_id, trigger="manual")
         return {"run": run, "crawler": crawler.status()}
 
+    @app.post("/api/monitors/{monitor_id}/recheck-ended")
+    async def recheck_ended(
+        monitor_id: int,
+        payload: RecheckEndedBody,
+        request: Request,
+    ) -> dict[str, Any]:
+        result = await _engine(request).recheck_unverified(monitor_id, limit=payload.limit)
+        return {"result": result, "crawler": _engine(request).status()}
+
     @app.get("/api/monitors/{monitor_id}/series")
     def monitor_series(
         monitor_id: int,
@@ -719,7 +732,7 @@ def create_app(
     def monitor_listings(
         monitor_id: int,
         request: Request,
-        status: str = Query("active", pattern="^(active|sold|excluded|all)$"),
+        status: str = Query("active", pattern="^(active|sold|delisted|unverified|ended|excluded|all)$"),
         sort: str = Query("price_asc", pattern="^(price_asc|price_desc|newest|want|first_seen)$"),
         favorite: bool = False,
         q: str = "",

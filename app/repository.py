@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Any
@@ -194,8 +193,14 @@ def list_listings(
     params: list[Any] = [monitor_id]
     if status == "active":
         where.append("l.status = 'active'")
-    elif status in ("sold", "ended"):
+    elif status == "sold":
         where.append("l.status = 'sold'")
+    elif status == "delisted":
+        where.append("l.status = 'delisted'")
+    elif status == "unverified":
+        where.append("l.status = 'unverified'")
+    elif status == "ended":
+        where.append("l.status IN ('sold', 'delisted', 'unverified')")
     elif status == "excluded":
         where.append("l.status = 'excluded'")
     if favorite_only:
@@ -228,6 +233,8 @@ def list_listings(
         SELECT
             COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active,
             COALESCE(SUM(CASE WHEN status = 'sold' THEN 1 ELSE 0 END), 0) AS sold,
+            COALESCE(SUM(CASE WHEN status = 'delisted' THEN 1 ELSE 0 END), 0) AS delisted,
+            COALESCE(SUM(CASE WHEN status = 'unverified' THEN 1 ELSE 0 END), 0) AS unverified,
             COALESCE(SUM(CASE WHEN status = 'excluded' THEN 1 ELSE 0 END), 0) AS excluded,
             COALESCE(SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END), 0) AS favorites
         FROM listings WHERE monitor_id = ?
@@ -240,6 +247,8 @@ def list_listings(
         "counts": {
             "active": int(counts_row["active"]),
             "sold": int(counts_row["sold"]),
+            "delisted": int(counts_row["delisted"]),
+            "unverified": int(counts_row["unverified"]),
             "excluded": int(counts_row["excluded"]),
             "favorites": int(counts_row["favorites"]),
         },
@@ -331,6 +340,50 @@ def set_listing_excluded(conn: sqlite3.Connection, listing_id: int, excluded: bo
     return True
 
 
+def list_unverified_listings(conn: sqlite3.Connection, monitor_id: int, limit: int = 20) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, monitor_id, platform_item_id, title, ended_at, ended_price FROM listings "
+        "WHERE monitor_id = ? AND status = 'unverified' ORDER BY ended_at DESC, id DESC LIMIT ?",
+        (monitor_id, max(1, min(int(limit), 200))),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def apply_verified_listing_status(
+    conn: sqlite3.Connection,
+    listing_id: int,
+    status: str,
+    now: datetime,
+) -> bool:
+    if status not in ("sold", "delisted", "online"):
+        return False
+    row = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
+    if row is None:
+        return False
+    iso = to_iso(now)
+    if status == "online":
+        conn.execute(
+            "UPDATE listings SET status = 'active', ended_at = NULL, ended_price = NULL, estimated = 0 WHERE id = ?",
+            (listing_id,),
+        )
+        conn.execute("DELETE FROM transactions WHERE listing_id = ? AND kind = 'unverified'", (listing_id,))
+        return True
+    conn.execute("UPDATE listings SET status = ?, estimated = 0 WHERE id = ?", (status, listing_id))
+    cur = conn.execute(
+        "UPDATE transactions SET kind = ?, estimated = 0 WHERE listing_id = ? AND kind = 'unverified'",
+        (status, listing_id),
+    )
+    if cur.rowcount == 0:
+        price = row["ended_price"] if row["ended_price"] is not None else row["price"]
+        occurred = row["ended_at"] or iso
+        conn.execute(
+            "INSERT INTO transactions(monitor_id, listing_id, title, price, kind, estimated, occurred_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?)",
+            (int(row["monitor_id"]), listing_id, row["title"], float(price), status, occurred),
+        )
+    return True
+
+
 def toggle_monitor_favorite(
     conn: sqlite3.Connection,
     monitor_id: int,
@@ -372,7 +425,7 @@ def _latest_deal(conn: sqlite3.Connection, monitor_id: int) -> dict[str, Any] | 
         FROM transactions t
         JOIN monitors m ON m.id = t.monitor_id
         LEFT JOIN listings l ON l.id = t.listing_id
-        WHERE t.monitor_id = ?
+        WHERE t.monitor_id = ? AND t.kind = 'sold'
         ORDER BY t.occurred_at DESC, t.id DESC LIMIT 1
         """,
         (monitor_id,),
@@ -443,8 +496,18 @@ def monitor_with_stats(conn: sqlite3.Connection, monitor: dict[str, Any], now: d
     )
     sold_24h = _count_since(
         conn,
-        "SELECT COUNT(*) FROM transactions WHERE monitor_id = ? AND occurred_at >= ?",
+        "SELECT COUNT(*) FROM transactions WHERE monitor_id = ? AND kind = 'sold' AND occurred_at >= ?",
         (monitor_id, since_24h),
+    )
+    delisted_24h = _count_since(
+        conn,
+        "SELECT COUNT(*) FROM transactions WHERE monitor_id = ? AND kind = 'delisted' AND occurred_at >= ?",
+        (monitor_id, since_24h),
+    )
+    unverified_count = _count_since(
+        conn,
+        "SELECT COUNT(*) FROM listings WHERE monitor_id = ? AND status = 'unverified'",
+        (monitor_id,),
     )
     below_target = 0
     if monitor.get("target_price") is not None:
@@ -469,6 +532,8 @@ def monitor_with_stats(conn: sqlite3.Connection, monitor: dict[str, Any], now: d
             "last_run": dict(last_run_row) if last_run_row else None,
             "new_24h": new_24h,
             "sold_24h": sold_24h,
+            "delisted_24h": delisted_24h,
+            "unverified_count": unverified_count,
             "below_target": below_target,
             "sparkline": sparkline,
             "has_data": latest is not None,
@@ -551,11 +616,19 @@ def get_frequency(conn: sqlite3.Connection, monitor_id: int, now: datetime) -> d
         (monitor_id, since_7d),
     )
     tx_row_24 = conn.execute(
-        "SELECT COUNT(*) AS c, AVG(price) AS a FROM transactions WHERE monitor_id = ? AND occurred_at >= ?",
+        "SELECT COUNT(*) AS c, AVG(price) AS a FROM transactions WHERE monitor_id = ? AND kind = 'sold' AND occurred_at >= ?",
         (monitor_id, since_24h),
     ).fetchone()
     tx_row_7 = conn.execute(
-        "SELECT COUNT(*) AS c, AVG(price) AS a FROM transactions WHERE monitor_id = ? AND occurred_at >= ?",
+        "SELECT COUNT(*) AS c, AVG(price) AS a FROM transactions WHERE monitor_id = ? AND kind = 'sold' AND occurred_at >= ?",
+        (monitor_id, since_7d),
+    ).fetchone()
+    delisted_row_24 = conn.execute(
+        "SELECT COUNT(*) AS c FROM transactions WHERE monitor_id = ? AND kind = 'delisted' AND occurred_at >= ?",
+        (monitor_id, since_24h),
+    ).fetchone()
+    delisted_row_7 = conn.execute(
+        "SELECT COUNT(*) AS c FROM transactions WHERE monitor_id = ? AND kind = 'delisted' AND occurred_at >= ?",
         (monitor_id, since_7d),
     ).fetchone()
     duration_rows = conn.execute(
@@ -581,6 +654,8 @@ def get_frequency(conn: sqlite3.Connection, monitor_id: int, now: datetime) -> d
         avg_days_to_sell=avg_days,
         tx_avg_24h=float(tx_row_24["a"]) if tx_row_24["a"] is not None else None,
         tx_avg_7d=float(tx_row_7["a"]) if tx_row_7["a"] is not None else None,
+        delisted_24h=int(delisted_row_24["c"] or 0),
+        delisted_7d=int(delisted_row_7["c"] or 0),
     )
 
 
@@ -604,9 +679,16 @@ def get_overview(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
     favorite_listings = _count_since(conn, "SELECT COUNT(*) FROM listings WHERE is_favorite = 1", ())
     new_24h = _count_since(conn, "SELECT COUNT(*) FROM listings WHERE status != 'excluded' AND first_seen_at >= ?", (since_24h,))
     tx_24 = conn.execute(
-        "SELECT COUNT(*) AS c, AVG(price) AS a FROM transactions WHERE occurred_at >= ?", (since_24h,)
+        "SELECT COUNT(*) AS c, AVG(price) AS a FROM transactions WHERE kind = 'sold' AND occurred_at >= ?",
+        (since_24h,),
     ).fetchone()
-    total_tx = _count_since(conn, "SELECT COUNT(*) FROM transactions", ())
+    delisted_24 = _count_since(
+        conn,
+        "SELECT COUNT(*) FROM transactions WHERE kind = 'delisted' AND occurred_at >= ?",
+        (since_24h,),
+    )
+    total_tx = _count_since(conn, "SELECT COUNT(*) FROM transactions WHERE kind = 'sold'", ())
+    total_delisted = _count_since(conn, "SELECT COUNT(*) FROM transactions WHERE kind = 'delisted'", ())
     avg_all_row = conn.execute("SELECT AVG(price) AS a FROM listings WHERE status = 'active'").fetchone()
     target_hits_row = conn.execute(
         """
@@ -645,8 +727,10 @@ def get_overview(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
         "tracked_listings": tracked_listings,
         "new_24h": new_24h,
         "sold_24h": int(tx_24["c"] or 0),
+        "delisted_24h": delisted_24,
         "tx_avg_24h": float(tx_24["a"]) if tx_24["a"] is not None else None,
         "total_transactions": total_tx,
+        "total_delisted": total_delisted,
         "avg_active_price": float(avg_all_row["a"]) if avg_all_row and avg_all_row["a"] is not None else None,
         "target_hits": int(target_hits_row["c"] or 0),
         "latest_snapshot_at": latest_snapshot_row["t"] if latest_snapshot_row else None,
@@ -688,7 +772,7 @@ def get_favorites(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
 def _in_finished_price_window(price: float, price_window: tuple[str, float] | None) -> bool:
     """价格排序下，翻页上限截断的结果窗口之外是否仍可判定该挂牌本应出现。
 
-    价格升序时扫描窗口覆盖最低价的连续区间：价格严格低于窗口最高价却未出现 → 已成交/下架；
+    价格升序时扫描窗口覆盖最低价的连续区间：价格严格低于窗口最高价却未出现 → 纳入详情核实候选；
     价格降序时同理。边界价可能与窗口末端同价商品互换位置，因此用严格不等号排除。
     """
     if price_window is None:
@@ -701,6 +785,32 @@ def _in_finished_price_window(price: float, price_window: tuple[str, float] | No
     return False
 
 
+def list_end_candidates(
+    conn: sqlite3.Connection,
+    monitor_id: int,
+    seen_item_ids: set[str],
+    *,
+    complete: bool,
+    price_window: tuple[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    if not complete and price_window is None:
+        return []
+    rows = conn.execute(
+        "SELECT id, platform_item_id, title, price FROM listings WHERE monitor_id = ? AND status = 'active'",
+        (monitor_id,),
+    ).fetchall()
+    candidates: list[dict[str, Any]] = []
+    for row in rows:
+        item_id = str(row["platform_item_id"])
+        if item_id in seen_item_ids:
+            continue
+        price = float(row["price"])
+        if not complete and not _in_finished_price_window(price, price_window):
+            continue
+        candidates.append(dict(row))
+    return candidates
+
+
 def apply_crawl_results(
     conn: sqlite3.Connection,
     monitor: dict[str, Any],
@@ -710,6 +820,7 @@ def apply_crawl_results(
     now: datetime,
     estimated: bool,
     price_window: tuple[str, float] | None = None,
+    end_statuses: dict[str, str] | None = None,
 ) -> dict[str, int]:
     monitor_id = int(monitor["id"])
     iso = to_iso(now)
@@ -854,6 +965,8 @@ def apply_crawl_results(
             updated_meta += 1
 
     ended_items = 0
+    sold_items = 0
+    delisted_items = 0
     if complete or price_window is not None:
         for item_id, row in existing.items():
             if row["status"] != "active" or item_id in seen:
@@ -861,23 +974,35 @@ def apply_crawl_results(
             price = float(row["price"])
             if not complete and not _in_finished_price_window(price, price_window):
                 continue
+            if end_statuses is not None:
+                end_status = end_statuses.get(item_id)
+                if end_status not in ("sold", "delisted"):
+                    continue
+            else:
+                end_status = "sold"
             conn.execute(
-                "UPDATE listings SET status = 'sold', ended_at = ?, ended_price = ?, estimated = ?, last_seen_at = ? "
+                "UPDATE listings SET status = ?, ended_at = ?, ended_price = ?, estimated = ?, last_seen_at = ? "
                 "WHERE id = ?",
-                (iso, price, 1 if estimated else 0, iso, int(row["id"])),
+                (end_status, iso, price, 1 if estimated else 0, iso, int(row["id"])),
             )
             conn.execute(
                 "INSERT INTO transactions(monitor_id, listing_id, title, price, kind, estimated, occurred_at) "
-                "VALUES (?, ?, ?, ?, 'sold', ?, ?)",
-                (monitor_id, int(row["id"]), row["title"], price, 1 if estimated else 0, iso),
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (monitor_id, int(row["id"]), row["title"], price, end_status, 1 if estimated else 0, iso),
             )
             ended_items += 1
+            if end_status == "sold":
+                sold_items += 1
+            else:
+                delisted_items += 1
     return {
         "items_found": len(seen),
         "new_items": new_items,
         "price_changes": price_changes,
         "updated_meta": updated_meta,
         "ended_items": ended_items,
+        "sold_items": sold_items,
+        "delisted_items": delisted_items,
     }
 
 
@@ -900,7 +1025,7 @@ def create_snapshot(
     avg_want = round(sum(wants) / len(wants), 2) if wants else 0.0
     since_24h = to_iso(now - timedelta(hours=24))
     sold_row = conn.execute(
-        "SELECT AVG(price) AS a FROM transactions WHERE monitor_id = ? AND occurred_at >= ? AND occurred_at <= ?",
+        "SELECT AVG(price) AS a FROM transactions WHERE monitor_id = ? AND kind = 'sold' AND occurred_at >= ? AND occurred_at <= ?",
         (monitor_id, since_24h, iso),
     ).fetchone()
     sold_avg = float(sold_row["a"]) if sold_row and sold_row["a"] is not None else None

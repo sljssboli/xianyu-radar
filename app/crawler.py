@@ -489,6 +489,16 @@ class CrawlerEngine:
             lo, hi = 5.0, 12.0
         return self.rng.uniform(lo, hi)
 
+    def _detail_delay_seconds(self, settings: dict[str, Any]) -> float:
+        try:
+            raw_lo = settings.get("min_delay_seconds")
+            raw_hi = settings.get("max_delay_seconds")
+            lo = max(0.0, float(raw_lo)) if raw_lo is not None else 3.0
+            hi = max(lo, float(raw_hi)) if raw_hi is not None else max(lo, 8.0)
+        except (TypeError, ValueError):
+            lo, hi = 3.0, 8.0
+        return self.rng.uniform(lo, hi)
+
     # ------------------------------------------------------------- run logic
     async def run_monitor(self, monitor_id: int, trigger: str = "manual") -> dict[str, Any]:
         with self.db.session() as conn:
@@ -501,6 +511,11 @@ class CrawlerEngine:
         if self._run_lock.locked():
             current = self._current or {}
             name = current.get("monitor_name")
+            if current.get("task") == "recheck":
+                raise CrawlerBusy(
+                    "正在核实待定记录" + (f"（{name}）" if name else "") + "，核实结束后才能再次巡检",
+                    extra={"current": current},
+                )
             raise CrawlerBusy(
                 "已有巡检任务正在进行" + (f"（{name}）" if name else ""),
                 extra={"current": current},
@@ -597,6 +612,7 @@ class CrawlerEngine:
         with self.db.session() as conn:
             run_id = repository.create_run(conn, monitor, trigger, started)
         self._current = {
+            "task": "crawl",
             "run_id": run_id,
             "monitor_id": monitor_id,
             "monitor_name": monitor["name"],
@@ -741,7 +757,7 @@ class CrawlerEngine:
             complete = error_kind is None and not last_has_more
 
             # 结果数超过翻页上限时无法遍历全部结果，但对价格排序的搜索，扫描窗口已覆盖一段完整的
-            # 价格区间：落在该区间内却未出现的挂牌可安全判定为已成交/下架。
+            # 价格区间：落在该区间内却未出现的挂牌可作为待核实候选，再查商品详情确认状态。
             price_window: tuple[str, float] | None = None
             if error_kind is None and not complete and source.requires_network and raw_prices:
                 sort_key = normalize_xianyu_sort((monitor.get("filters") or {}).get("xianyu_sort"))
@@ -771,6 +787,62 @@ class CrawlerEngine:
                 else:
                     error_kind = "empty"
                     failure_message = "未获取到任何商品数据，为避免误判本次不更新挂牌状态"
+
+            detail_checked = 0
+            detail_statuses: dict[str, str] | None = None
+            if (
+                error_kind is None
+                and items_list
+                and (complete or price_window is not None)
+                and hasattr(source, "fetch_item_status")
+            ):
+                detail_statuses = {}
+                seen_ids = {str(dto.platform_item_id) for dto in items_list}
+                with self.db.session() as conn:
+                    candidates = repository.list_end_candidates(
+                        conn,
+                        monitor_id,
+                        seen_ids,
+                        complete=complete,
+                        price_window=price_window,
+                    )
+                if candidates:
+                    ctx.log(
+                        "info",
+                        f"搜索中消失的 {len(candidates)} 条挂牌，将逐条核实商品详情状态（区分成交与已下架）",
+                    )
+                for index, candidate in enumerate(candidates):
+                    item_id = str(candidate["platform_item_id"])
+                    if index > 0:
+                        await self._sleep(self._detail_delay_seconds(settings))
+                    detail_checked += 1
+                    try:
+                        status = await source.fetch_item_status(item_id, ctx)  # type: ignore[attr-defined]
+                    except ChallengeDetected as exc:
+                        error_kind = "challenge"
+                        failure_message = f"核实商品 {item_id} 状态时触发平台安全校验：{exc.reason}"
+                        break
+                    except BudgetExceeded as exc:
+                        error_kind = "budget"
+                        failure_message = f"核实商品 {item_id} 状态时{exc}"
+                        break
+                    except SourceError as exc:
+                        ctx.log("warn", f"核实商品 {item_id} 详情状态失败：{exc}；保持原状态，不判定成交或下架")
+                        continue
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.exception("unexpected detail status error")
+                        ctx.log(
+                            "warn",
+                            f"核实商品 {item_id} 详情状态出现异常：{type(exc).__name__}: {exc}；保持原状态",
+                        )
+                        continue
+                    if status in ("sold", "delisted"):
+                        detail_statuses[item_id] = status
+                        ctx.log("info", f"商品 {item_id} 状态核实为：{'成交' if status == 'sold' else '已下架'}")
+                    elif status == "online":
+                        ctx.log("info", f"商品 {item_id} 详情仍为在线，保留在售状态")
 
             if error_kind is None:
                 run_status = "success"
@@ -811,6 +883,7 @@ class CrawlerEngine:
                         now=finished_at,
                         estimated=not source.requires_network,
                         price_window=price_window,
+                        end_statuses=detail_statuses,
                     )
                     snapshot = repository.create_snapshot(
                         conn,
@@ -818,7 +891,7 @@ class CrawlerEngine:
                         run_id=run_id,
                         now=finished_at,
                         new_count=applied["new_items"],
-                        sold_count=applied["ended_items"],
+                        sold_count=applied["sold_items"],
                     )
                     repository.update_crawl_schedule(
                         conn,
@@ -840,7 +913,8 @@ class CrawlerEngine:
             if applied is not None and snapshot is not None:
                 applied_text = (
                     f"新增 {applied['new_items']}，价格变动 {applied['price_changes']}，"
-                    f"下架/成交 {applied['ended_items']}，当前在售 {snapshot['active_count']}，"
+                    f"成交 {applied['sold_items']}，下架 {applied['delisted_items']}，"
+                    f"当前在售 {snapshot['active_count']}，"
                     f"均价 {snapshot['avg_price'] if snapshot['avg_price'] is not None else '—'}，"
                     f"最低价 {snapshot['min_price'] if snapshot['min_price'] is not None else '—'}"
                 )
@@ -864,7 +938,13 @@ class CrawlerEngine:
                 "raw_items": raw_seen,
                 "filtered_out": filtered_out,
                 "pruned_filtered": pruned_filtered,
+                "detail_checked": detail_checked,
             }
+            if detail_statuses is not None:
+                details["detail_resolved"] = {
+                    "sold": sum(1 for status in detail_statuses.values() if status == "sold"),
+                    "delisted": sum(1 for status in detail_statuses.values() if status == "delisted"),
+                }
             if price_window is not None:
                 details["price_window"] = {"direction": price_window[0], "boundary": price_window[1]}
             if cooldown_until is not None:
@@ -915,6 +995,162 @@ class CrawlerEngine:
                 run = repository.get_run(conn, run_id)
             assert run is not None
             return run
+        finally:
+            self._current = None
+
+    async def recheck_unverified(self, monitor_id: int, *, limit: int = 20) -> dict[str, Any]:
+        """逐条核实旧版遗留的“待核实”挂牌状态，区分成交、下架与恢复在售。"""
+        with self.db.session() as conn:
+            monitor = repository.get_monitor(conn, monitor_id)
+        if monitor is None:
+            raise MonitorNotFound(f"监控项 #{monitor_id} 不存在")
+        source = self.sources.get(monitor.get("source") or "")
+        if source is None:
+            raise UnknownSource(f"未知数据源：{monitor.get('source')}")
+        if not hasattr(source, "fetch_item_status"):
+            raise CrawlerError("当前数据源不支持商品详情状态核实")
+        if self._run_lock.locked():
+            current = self._current or {}
+            if current.get("task") == "recheck":
+                name = current.get("monitor_name")
+                raise CrawlerBusy(
+                    "正在核实待定记录" + (f"（{name}）" if name else "") + "，请等待当前核实结束",
+                    extra={"current": current},
+                )
+            raise CrawlerBusy(
+                "已有巡检任务正在进行" + (f"（{current.get('monitor_name')}）" if current.get("monitor_name") else ""),
+                extra={"current": current},
+            )
+        async with self._run_lock:
+            return await self._recheck_locked(monitor, source, monitor_id, limit)
+
+    async def _recheck_locked(
+        self,
+        monitor: dict[str, Any],
+        source: BaseSource,
+        monitor_id: int,
+        limit: int,
+    ) -> dict[str, Any]:
+        settings = load_crawler_settings(self.db)
+        cookie = effective_cookie(settings, self.app_settings)
+        now = self.now()
+        if source.requires_network:
+            cooldown = self._cooldown_until()
+            if cooldown is not None and cooldown > now:
+                remaining = int((cooldown - now).total_seconds())
+                raise CrawlerCooldown(
+                    f"平台风控冷却中，还需等待 {_fmt_duration(remaining)}，期间不再访问闲鱼",
+                    extra={"cooldown_until": to_iso(cooldown), "remaining_seconds": remaining},
+                )
+            if cooldown is not None:
+                await self._clear_expired_cooldown(now)
+            if source.name == "xianyu" and not cookie:
+                raise CrawlerError("未配置闲鱼登录 Cookie，无法核实商品状态")
+            budget_limit = self._budget_limit(settings)
+            budget_used = self._budget_used(now)
+            if budget_limit > 0 and budget_used >= budget_limit:
+                raise CrawlerBudgetExceeded(
+                    f"已达到每日请求预算（{budget_limit} 次），今日不再访问外部平台",
+                    extra={"limit": budget_limit, "used": budget_used},
+                )
+        with self.db.session() as conn:
+            rows = repository.list_unverified_listings(conn, monitor_id, limit)
+        result = {
+            "monitor_id": monitor_id,
+            "checked": 0,
+            "sold": 0,
+            "delisted": 0,
+            "online": 0,
+            "failed": 0,
+            "remaining": 0,
+            "status": "success",
+            "message": "",
+        }
+
+        def remaining_unverified() -> int:
+            with self.db.session() as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM listings WHERE monitor_id = ? AND status = 'unverified'",
+                    (monitor_id,),
+                ).fetchone()
+            return int(row["c"] or 0)
+
+        if not rows:
+            result["message"] = "没有待核实的挂牌记录"
+            return result
+        self._current = {
+            "task": "recheck",
+            "monitor_id": monitor_id,
+            "monitor_name": monitor["name"],
+            "source": source.name,
+            "started_at": to_iso(now),
+            "checked": 0,
+            "total": len(rows),
+        }
+        try:
+            ctx = CrawlContext(
+                monitor=dict(monitor),
+                run_id=0,
+                settings=settings,
+                cookie=cookie,
+                tick=self._tick,
+                log=lambda level, msg: self._log(None, monitor_id, level, msg),
+                before_request=lambda: self._before_network_request(settings, 0, monitor_id),
+                sleep=self._sleep,
+            )
+            self._log(None, monitor_id, "info", f"开始核实「{monitor['name']}」的 {len(rows)} 条待定结束记录")
+            for index, row in enumerate(rows):
+                if index > 0:
+                    await self._sleep(self._detail_delay_seconds(settings))
+                item_id = str(row["platform_item_id"])
+                result["checked"] += 1
+                self._current["checked"] = result["checked"]
+                try:
+                    status = await source.fetch_item_status(item_id, ctx)  # type: ignore[attr-defined]
+                except ChallengeDetected as exc:
+                    minutes = max(1, int(settings.get("block_cooldown_minutes") or 45))
+                    cooldown_until = self.now() + timedelta(minutes=minutes)
+                    self.db.set_runtime_state("cooldown_until", to_iso(cooldown_until))
+                    self.db.set_runtime_state("requests_since_break", 0)
+                    await source.close()
+                    result["status"] = "blocked"
+                    result["remaining"] = remaining_unverified()
+                    result["message"] = f"核实过程中触发平台安全校验：{exc.reason}；已停止并冷却至 {to_iso(cooldown_until)}"
+                    self._log(None, monitor_id, "warn", result["message"])
+                    return result
+                except BudgetExceeded as exc:
+                    result["status"] = "partial"
+                    result["remaining"] = remaining_unverified()
+                    result["message"] = str(exc)
+                    self._log(None, monitor_id, "warn", f"核实待定记录中断：{exc}")
+                    return result
+                except SourceError as exc:
+                    result["failed"] += 1
+                    self._log(None, monitor_id, "warn", f"核实商品 {item_id} 状态失败：{exc}；保持待核实")
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                if status not in ("sold", "delisted", "online"):
+                    result["failed"] += 1
+                    continue
+                with self.db.session() as conn:
+                    updated = repository.apply_verified_listing_status(conn, int(row["id"]), status, now)
+                if not updated:
+                    result["failed"] += 1
+                    continue
+                result[status] += 1
+                label = {"sold": "成交", "delisted": "已下架", "online": "仍在售"}[status]
+                self._log(None, monitor_id, "info", f"商品 {item_id} 核实结果：{label}")
+            result["remaining"] = remaining_unverified()
+            remaining_text = (
+                f"；还剩 {result['remaining']} 条，请再次点击继续核实" if result["remaining"] > 0 else "；已全部核实完成"
+            )
+            result["message"] = (
+                f"本批已核实 {result['checked']} 条：成交 {result['sold']}，下架 {result['delisted']}，"
+                f"恢复在售 {result['online']}，失败 {result['failed']}{remaining_text}"
+            )
+            self._log(None, monitor_id, "info", result["message"])
+            return result
         finally:
             self._current = None
 

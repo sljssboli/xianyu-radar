@@ -5,7 +5,6 @@ import json
 import random
 import re
 import time
-from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -16,11 +15,17 @@ from ..timeutil import to_iso
 from .base import BaseSource, ChallengeDetected, CrawlContext, CrawlPage, ListingDTO, SourceError
 
 SEARCH_API = "mtop.taobao.idlemtopsearch.pc.search"
+DETAIL_API = "mtop.taobao.idle.pc.detail"
 APP_KEY = "34839810"
 MTOP_URL = f"https://h5api.m.goofish.com/h5/{SEARCH_API}/1.0/"
+DETAIL_URL = f"https://h5api.m.goofish.com/h5/{DETAIL_API}/1.0/"
 HOME_URL = "https://www.goofish.com/"
 ITEM_URL = "https://www.goofish.com/item?id={item_id}&categoryId={category_id}"
 PAGE_SIZE = 30
+ITEM_STATUS_SOLD = "卖掉了"
+ITEM_STATUS_DELISTED = "已下架"
+ITEM_STATUS_ONLINE = "在线"
+ITEM_NOT_FOUND_MARKERS = ("FAIL_BIZ_ITEM_DEL_NOT_FOUND", "FAIL_BIZ_ITEM_NOT_FOUND")
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -586,6 +591,120 @@ class XianyuSource(BaseSource):
         else:
             has_more = len(items) >= PAGE_SIZE
         return CrawlPage(items=items, has_more=has_more, total=total)
+
+    @staticmethod
+    def parse_detail_status(payload: dict[str, Any]) -> str:
+        data = payload.get("data")
+        item: dict[str, Any] | None = None
+        if isinstance(data, dict):
+            if isinstance(data.get("itemDO"), dict):
+                item = data["itemDO"]
+            elif isinstance(data.get("itemDetailDO"), dict):
+                nested = data["itemDetailDO"].get("itemDO")
+                if isinstance(nested, dict):
+                    item = nested
+        if item is not None:
+            status_text = str(item.get("itemStatusStr") or "").strip()
+            if status_text == ITEM_STATUS_SOLD:
+                return "sold"
+            if status_text == ITEM_STATUS_DELISTED:
+                return "delisted"
+            if status_text == ITEM_STATUS_ONLINE:
+                return "online"
+            raise SourceError(f"商品详情返回未知状态：{status_text or '空'}")
+        raise SourceError("商品详情未返回 itemStatusStr 状态字段")
+
+    async def _mtop_detail_call(
+        self,
+        ctx: CrawlContext,
+        item_id: str,
+        token: str,
+    ) -> httpx.Response:
+        data_str = json.dumps({"itemId": item_id}, ensure_ascii=False, separators=(",", ":"))
+        timestamp = str(int(time.time() * 1000))
+        sign = hashlib.md5(f"{token}&{timestamp}&{APP_KEY}&{data_str}".encode("utf-8")).hexdigest()
+        params = {
+            "jsv": "2.7.2",
+            "appKey": APP_KEY,
+            "t": timestamp,
+            "sign": sign,
+            "api": DETAIL_API,
+            "v": "1.0",
+            "type": "originaljson",
+            "dataType": "json",
+            "timeout": "20000",
+            "accountSite": "xianyu",
+            "needLoginPC": "false",
+            "showErrorToast": "false",
+            "needLogin": "false",
+            "sessionOption": "AutoLoginOnly",
+            "ecode": "0",
+        }
+        headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": "https://www.goofish.com/item?id=" + quote(item_id),
+            "Origin": "https://www.goofish.com",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-site",
+        }
+        await self._before_request(ctx, f"item detail {item_id}")
+        assert self._client is not None
+        try:
+            return await self._client.post(DETAIL_URL, params=params, data={"data": data_str}, headers=headers)
+        except httpx.HTTPError as exc:
+            raise SourceError(f"请求闲鱼商品详情失败：{_describe_network_error(exc)}") from exc
+
+    async def fetch_item_status(self, item_id: str, ctx: CrawlContext) -> str:
+        """查询商品详情页真实状态：online / sold / delisted。"""
+        await self._ensure_client(ctx.cookie, ctx.log)
+        await self._maybe_rotate(ctx)
+        await self._warmup(ctx)
+        assert self._client is not None
+        token_tries = 0
+        while True:
+            token_cookie = self._get_cookie("_m_h5_tk")
+            token = token_cookie.split("_")[0] if token_cookie else ""
+            response = await self._mtop_detail_call(ctx, item_id, token)
+            if response.status_code in (403, 429):
+                reason = f"商品详情接口返回 HTTP {response.status_code}，疑似触发访问限制"
+                self._last_block = {"at": to_iso(), "reason": reason}
+                raise ChallengeDetected(reason, str(response.url), response.status_code)
+            if response.status_code >= 500:
+                raise SourceError(f"闲鱼商品详情服务暂时不可用（HTTP {response.status_code}）")
+            try:
+                payload = response.json()
+            except ValueError:
+                if detect_html_challenge(response.text, response.status_code):
+                    reason = "商品详情接口返回访问校验页（可能需要登录或完成滑块验证）"
+                    self._last_block = {"at": to_iso(), "reason": reason}
+                    raise ChallengeDetected(reason, str(response.url), response.status_code)
+                raise SourceError("闲鱼商品详情返回了非 JSON 内容，可能页面改版或会话无效")
+            if not isinstance(payload, dict):
+                raise SourceError("闲鱼商品详情返回内容格式异常")
+            ret_text = _ret_text(payload)
+            lower_ret = ret_text.lower()
+            if any(marker in ret_text.upper() for marker in ITEM_NOT_FOUND_MARKERS):
+                return "delisted"
+            if "success" in lower_ret:
+                return self.parse_detail_status(payload)
+            challenge_hint = self._challenge_from_data(payload)
+            if challenge_hint or any(marker in lower_ret for marker in MTOP_CHALLENGE_MARKERS):
+                reason = friendly_challenge_reason(ret_text) if ret_text else (challenge_hint or "平台返回安全校验")
+                self._last_block = {"at": to_iso(), "reason": reason}
+                raise ChallengeDetected(reason, str(response.url), response.status_code)
+            if any(marker in lower_ret for marker in TOKEN_MARKERS):
+                if token_tries == 0:
+                    token_tries += 1
+                    if not self._get_cookie("_m_h5_tk"):
+                        self._set_cookie("_m_h5_tk", "")
+                    ctx.log("debug", "商品详情令牌为空或过期，重新获取 _m_h5_tk 后重试一次")
+                    continue
+                reason = "商品详情会话令牌失效（_m_h5_tk），请更新登录 Cookie 后重试"
+                self._last_block = {"at": to_iso(), "reason": reason}
+                raise ChallengeDetected(reason, str(response.url), response.status_code)
+            raise SourceError(f"闲鱼商品详情接口返回异常：{(ret_text or '未知错误')[:120]}")
 
     async def fetch_page(self, monitor: dict[str, Any], page: int, ctx: CrawlContext) -> CrawlPage:
         await self._ensure_client(ctx.cookie, ctx.log)

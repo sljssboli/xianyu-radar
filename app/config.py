@@ -8,7 +8,7 @@ from pathlib import Path
 APP_NAME = "闲鱼行情雷达"
 APP_ID = "xianyu-radar"
 APP_SUBTITLE = "Goofish Radar · 二手行情监控与拟人化巡检"
-VERSION = "1.0.10"
+VERSION = "1.0.11"
 
 
 def _project_root() -> Path:

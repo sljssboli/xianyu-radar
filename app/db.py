@@ -167,6 +167,30 @@ class Database:
     def init_schema(self) -> None:
         with self.session() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._migrate_legacy_xianyu_ends(conn)
+
+    @staticmethod
+    def _migrate_legacy_xianyu_ends(conn: sqlite3.Connection) -> None:
+        """旧版把闲鱼搜索中消失的挂牌直接当成交；迁移为待核实，由详情状态确认后再分类。"""
+        marker = "end_status_classification_v1"
+        if conn.execute("SELECT 1 FROM runtime_state WHERE key = ?", (marker,)).fetchone():
+            return
+        conn.execute(
+            """
+            UPDATE listings SET status = 'unverified', estimated = 1
+            WHERE status = 'sold' AND monitor_id IN (SELECT id FROM monitors WHERE source = 'xianyu')
+            """
+        )
+        conn.execute(
+            """
+            UPDATE transactions SET kind = 'unverified', estimated = 1
+            WHERE kind = 'sold' AND monitor_id IN (SELECT id FROM monitors WHERE source = 'xianyu')
+            """
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO runtime_state(key, value) VALUES(?, ?)",
+            (marker, json.dumps(True)),
+        )
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         with self.session() as conn:

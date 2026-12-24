@@ -79,6 +79,8 @@
     opts = opts || {};
     var isActive = item.status === 'active';
     var isExcluded = item.status === 'excluded';
+    var isDelisted = item.status === 'delisted';
+    var isUnverified = item.status === 'unverified';
     var isDemo = item.monitor_source === 'demo';
     var price = isActive ? item.price : (item.ended_price !== null && item.ended_price !== undefined ? item.ended_price : item.price);
     var hitTarget = isActive && item.monitor_target_price !== null && item.monitor_target_price !== undefined && price <= Number(item.monitor_target_price);
@@ -96,8 +98,12 @@
       if (item.location) meta.push('<span>' + esc(item.location) + '</span>');
       meta.push('<span title="首次发现 ' + fmtFull(item.first_seen_at) + '">上架 ' + timeAgo(item.first_seen_at) + '</span>');
     } else {
-      var simulated = isDemo || item.estimated;
-      meta.push('<span class="badge ' + (simulated ? 'purple' : 'bad') + '">' + (simulated ? '模拟成交' : '已成交 / 下架') + '</span>');
+      var endBadge;
+      if (isDemo) endBadge = '<span class="badge purple">模拟成交</span>';
+      else if (isDelisted) endBadge = '<span class="badge warn" title="闲鱼商品详情确认已下架，不计入成交">已下架</span>';
+      else if (isUnverified) endBadge = '<span class="badge warn" title="旧版仅凭搜索消失记录，尚未核实成交或下架">待核实</span>';
+      else endBadge = '<span class="badge good" title="闲鱼商品详情确认已卖掉">已成交</span>';
+      meta.push(endBadge);
       meta.push('<span>' + (item.seller_name ? esc(item.seller_name) : '卖家未知') + '</span>');
       if (item.location) meta.push('<span>' + esc(item.location) + '</span>');
       meta.push('<span title="' + fmtFull(item.ended_at) + '">' + timeAgo(item.ended_at) + '结束</span>');
@@ -107,7 +113,10 @@
     if (isActive) {
       if (item.price_changed_at) sub = '<div class="lr-sub">调价于 ' + timeAgo(item.price_changed_at) + '</div>';
     } else if (!isExcluded) {
-      sub = '<div class="lr-sub">成交价' + (isDemo ? '（模拟）' : (item.estimated ? '（估算）' : '')) + '</div>';
+      if (isDemo) sub = '<div class="lr-sub">成交价（模拟）</div>';
+      else if (isDelisted) sub = '<div class="lr-sub">下架前挂牌价</div>';
+      else if (isUnverified) sub = '<div class="lr-sub">原挂牌价（待核实）</div>';
+      else sub = '<div class="lr-sub">成交价' + (item.estimated ? '（估算）' : '') + '</div>';
     }
     var canLink = !isDemo && !!item.item_url;
     var titleHtml = canLink
@@ -144,13 +153,24 @@
   components.txRow = function (tx, opts) {
     opts = opts || {};
     var isDemo = tx.monitor_source === 'demo';
+    var kind = tx.kind || 'sold';
     var estimated = isDemo || tx.estimated;
     var canLink = !isDemo && !!tx.item_url;
     var titleHtml = canLink
       ? '<a class="tx-title" href="' + esc(tx.item_url) + '" target="_blank" rel="noopener noreferrer" style="color:inherit">' + esc(tx.title) + '</a>'
       : '<div class="tx-title">' + esc(tx.title) + '</div>';
+    var badgeCls = 'good', badgeText = '成交', rowIcon = 'check';
+    if (isDemo) {
+      badgeCls = 'purple'; badgeText = '模拟成交'; rowIcon = 'box';
+    } else if (kind === 'delisted') {
+      badgeCls = 'warn'; badgeText = '已下架'; rowIcon = 'ban';
+    } else if (kind === 'unverified') {
+      badgeCls = 'warn'; badgeText = '待核实'; rowIcon = 'alert';
+    } else if (estimated) {
+      badgeCls = 'purple'; badgeText = '估算成交'; rowIcon = 'box';
+    }
     var meta = [];
-    meta.push('<span class="badge ' + (estimated ? 'purple' : 'good') + '">' + (isDemo ? '模拟成交' : (estimated ? '估算成交' : '成交')) + '</span>');
+    meta.push('<span class="badge ' + badgeCls + '">' + badgeText + '</span>');
     if (!opts.hideMonitor && tx.monitor_id) {
       meta.push('<a href="#/monitors/' + tx.monitor_id + '" style="color:var(--muted)">' + esc(tx.monitor_name || ('监控 #' + tx.monitor_id)) + '</a>');
     }
@@ -159,7 +179,7 @@
     meta.push('<span title="' + fmtFull(tx.occurred_at) + '">' + fmtTime(tx.occurred_at) + '</span>');
     return '' +
       '<div class="tx-row">' +
-        '<div class="tx-icon' + (estimated ? ' estimated' : '') + '">' + icon(estimated ? 'box' : 'check') + '</div>' +
+        '<div class="tx-icon' + (estimated ? ' estimated' : '') + '">' + icon(rowIcon) + '</div>' +
         '<div class="tx-main">' +
           titleHtml +
           '<div class="tx-meta">' + meta.filter(Boolean).join('<span class="sep">·</span>') + '</div>' +
@@ -181,7 +201,13 @@
       if (run.status === 'success') {
         var parts = ['「' + (run.monitor_name || '监控项') + '」' + (opts.firstRun ? '首次巡检完成' : '巡检完成'), '在售 ' + run.items_found + ' 条'];
         if (run.price_changes) parts.push('调价 ' + run.price_changes + ' 条');
-        if (run.ended_items) parts.push('成交/下架 ' + run.ended_items + ' 条');
+        var applied = run.details && run.details.applied;
+        if (applied) {
+          if (applied.sold_items) parts.push('成交 ' + applied.sold_items + ' 条');
+          if (applied.delisted_items) parts.push('下架 ' + applied.delisted_items + ' 条');
+        } else if (run.ended_items) {
+          parts.push('结束 ' + run.ended_items + ' 条');
+        }
         Radar.toast(parts.join('，'), 'success', 3600);
       } else if (run.status === 'blocked') {
         Radar.toast((run.message || '巡检触发风控') + '（已进入冷却，不会重试或绕过验证）', 'warn', 7000);
@@ -221,7 +247,13 @@
           if (run.status === 'success') {
             var parts = ['「' + run.monitor_name + '」巡检完成', '在售 ' + run.items_found + ' 条'];
             if (run.price_changes) parts.push('调价 ' + run.price_changes + ' 条');
-            if (run.ended_items) parts.push('成交/下架 ' + run.ended_items + ' 条');
+            var applied = run.details && run.details.applied;
+            if (applied) {
+              if (applied.sold_items) parts.push('成交 ' + applied.sold_items + ' 条');
+              if (applied.delisted_items) parts.push('下架 ' + applied.delisted_items + ' 条');
+            } else if (run.ended_items) {
+              parts.push('结束 ' + run.ended_items + ' 条');
+            }
             Radar.toast(parts.join('，'), 'success', 3600);
           } else if (run.status === 'blocked') {
             Radar.toast(run.message + '（已进入冷却，不会重试或绕过验证）', 'warn', 7000);

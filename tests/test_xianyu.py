@@ -479,3 +479,61 @@ def test_fetch_page_empty_result_list_returns_empty_page():
     assert page.total == 0
     assert page.has_more is False
     assert any("搜索结果为 0 条" in msg for _lvl, msg in logs)
+
+
+def test_parse_detail_status_distinguishes_sold_delisted_and_online():
+    def payload(status_text):
+        return {"ret": ["SUCCESS::调用成功"], "data": {"itemDO": {"itemStatusStr": status_text}}}
+
+    assert XianyuSource.parse_detail_status(payload("卖掉了")) == "sold"
+    assert XianyuSource.parse_detail_status(payload("已下架")) == "delisted"
+    assert XianyuSource.parse_detail_status(payload("在线")) == "online"
+    with pytest.raises(SourceError):
+        XianyuSource.parse_detail_status({"ret": ["SUCCESS::调用成功"], "data": {}})
+
+
+def test_fetch_item_status_posts_detail_and_handles_not_found_and_challenge():
+    posts: list[dict] = []
+    responses = {
+        "1001": {"ret": ["SUCCESS::调用成功"], "data": {"itemDO": {"itemStatusStr": "卖掉了"}}},
+        "1002": {"ret": ["SUCCESS::调用成功"], "data": {"itemDO": {"itemStatusStr": "已下架"}}},
+        "1003": {"ret": ["FAIL_BIZ_ITEM_DEL_NOT_FOUND::宝贝被删掉了"], "data": {}},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "www.goofish.com":
+            return httpx.Response(200, text="<html><title>闲鱼</title></html>")
+        assert request.method == "POST"
+        assert "mtop.taobao.idle.pc.detail" in str(request.url)
+        body = request.content.decode("utf-8")
+        item_id = next(key for key in responses if key in body)
+        posts.append({"query": dict(request.url.params), "body": body})
+        return httpx.Response(200, json=responses[item_id])
+
+    source = _make_source(handler)
+    ctx, _logs, _sleeps, requests = _context(cookie="t=1; _m_h5_tk=abc_123")
+
+    async def scenario():
+        return [
+            await source.fetch_item_status("1001", ctx),
+            await source.fetch_item_status("1002", ctx),
+            await source.fetch_item_status("1003", ctx),
+        ]
+
+    assert asyncio.run(scenario()) == ["sold", "delisted", "delisted"]
+    assert len(posts) == 3
+    assert posts[0]["query"]["accountSite"] == "xianyu"
+    assert "1001" in posts[0]["body"]
+
+    def challenge_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "www.goofish.com":
+            return httpx.Response(200, text="<html><title>闲鱼</title></html>")
+        return httpx.Response(
+            200,
+            json={"ret": ["RGV587_ERROR::SM::被挤爆啦"], "data": {"url": "https://passport.goofish.com/mini_login.htm"}},
+        )
+
+    bad_source = _make_source(challenge_handler)
+    bad_ctx, _logs, _sleeps, _requests = _context(cookie="t=1; _m_h5_tk=abc_123")
+    with pytest.raises(ChallengeDetected):
+        asyncio.run(bad_source.fetch_item_status("1001", bad_ctx))

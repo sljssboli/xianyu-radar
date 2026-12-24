@@ -21,12 +21,18 @@
       : esc(item.title);
     var statusBadge = isActive
       ? (isDemo ? '<span class="badge demo">' + icon('database', 'xs') + '模拟挂牌</span>' : '<span class="badge good">' + icon('tag', 'xs') + '在售中</span>')
-      : '<span class="badge muted">' + (isDemo ? '模拟成交' : (item.estimated ? '已成交（估算）' : '已成交 / 下架')) + '</span>';
+      : (isDemo
+        ? '<span class="badge purple">模拟成交</span>'
+        : (item.status === 'delisted'
+          ? '<span class="badge warn" title="闲鱼商品详情确认已下架">已下架</span>'
+          : (item.status === 'unverified'
+            ? '<span class="badge warn" title="尚未核实成交或下架">待核实</span>'
+            : '<span class="badge muted">' + (item.estimated ? '已成交（估算）' : '已成交') + '</span>')));
     var spark = item.history && item.history.length > 1
       ? '<div class="mc-spark">' + RadarCharts.sparklineSvg(item.history.map(function (h) { return h.price; }), '#8b5cf6') + '</div>'
       : '';
     var txLine = item.transaction
-      ? '<span>成交价 ' + fmtMoney(item.transaction.price) + (item.transaction.estimated ? '（估算）' : '') + '</span>'
+      ? '<span>' + (item.transaction.kind === 'delisted' ? '下架前价格 ' : (item.transaction.kind === 'unverified' ? '待核实价格 ' : '成交价 ')) + fmtMoney(item.transaction.price) + (item.transaction.estimated ? '（估算）' : '') + '</span>'
       : '';
     return '' +
       '<article class="fav-card" data-listing-id="' + item.id + '">' +
@@ -143,12 +149,17 @@
     var monitorId = ctx.query.monitor ? Number(ctx.query.monitor) : null;
     if (monitorId && !monitors.some(function (m) { return Number(m.id) === monitorId; })) monitorId = null;
 
+    var unverifiedTotal = monitors.reduce(function (sum, m) { return sum + Number(m.unverified_count || 0); }, 0);
+    var recheckBtnHtml = unverifiedTotal > 0
+      ? '<button type="button" class="btn sm ghost" id="activity-recheck-btn" title="每批最多核实 20 条，完成后可再次点击继续（拟人节奏）">' + icon('shield', 'xs') + '<span>核实下一批（剩余 ' + fmtInt(unverifiedTotal) + '）</span></button>'
+      : '';
     ctx.root.innerHTML =
       '<div class="stack">' +
         '<div id="activity-banner"></div>' +
         '<div class="card">' +
           '<div class="toolbar mb-12">' +
-            '<div class="card-sub hide-xs" style="flex:1">巡检发现挂牌下架 / 成交后，会在这里记录成交价格</div>' +
+            '<div class="card-sub hide-xs" style="flex:1">巡检发现真实成交或下架后，会在这里记录；两者用不同标签区分</div>' +
+            recheckBtnHtml +
             activityMonitorSelectHtml(monitors, monitorId) +
           '</div>' +
           '<div id="activity-panel"><div class="page-loading"><span class="spinner"></span>加载中…</div></div>' +
@@ -156,6 +167,47 @@
       '</div>';
 
     bindActivityBanner(ctx, ctx.root.querySelector('#activity-banner'));
+
+    var recheckBtn = ctx.root.querySelector('#activity-recheck-btn');
+    if (recheckBtn) {
+      recheckBtn.addEventListener('click', async function () {
+        if (recheckBtn.disabled) return;
+        var targets = monitorId
+          ? monitors.filter(function (m) { return Number(m.id) === monitorId && Number(m.unverified_count || 0) > 0; })
+          : monitors.filter(function (m) { return Number(m.unverified_count || 0) > 0; });
+        if (!targets.length) {
+          Radar.toast('当前筛选的监控项没有待核实记录', 'info', 2600);
+          return;
+        }
+        recheckBtn.disabled = true;
+        var original = recheckBtn.innerHTML;
+        recheckBtn.innerHTML = '<span class="spinner"></span><span>正在核实…</span>';
+        try {
+          var summary = { checked: 0, sold: 0, delisted: 0, online: 0, failed: 0 };
+          var blockedMessage = '';
+          var lastMessage = '';
+          for (var i = 0; i < targets.length; i++) {
+            var res = await Radar.api.recheckEnded(targets[i].id, { limit: 20 });
+            var r = res.result || {};
+            summary.checked += Number(r.checked || 0);
+            summary.sold += Number(r.sold || 0);
+            summary.delisted += Number(r.delisted || 0);
+            summary.online += Number(r.online || 0);
+            summary.failed += Number(r.failed || 0);
+            lastMessage = r.message || '';
+            if (res.crawler) { Radar.state.status = res.crawler; Radar.updateChrome(res.crawler); }
+            if (r.status === 'blocked') { blockedMessage = r.message || '核实触发平台安全校验'; break; }
+          }
+          var summaryMessage = '本次核实 ' + summary.checked + ' 条：成交 ' + summary.sold + '，下架 ' + summary.delisted + '，恢复在售 ' + summary.online + (summary.failed ? '，失败 ' + summary.failed : '');
+          Radar.toast(blockedMessage || ((targets.length === 1 && lastMessage) ? lastMessage : summaryMessage), blockedMessage ? 'warn' : 'success', 6500);
+          if (ctx.alive()) Radar.refreshRoute({ scroll: false });
+        } catch (err) {
+          recheckBtn.disabled = false;
+          recheckBtn.innerHTML = original;
+          Radar.toast(err.message || '核实待定记录失败', 'error', 6000);
+        }
+      });
+    }
 
     var panel = ctx.root.querySelector('#activity-panel');
     var monSelect = ctx.root.querySelector('#activity-monitor');
@@ -168,10 +220,10 @@
     if (!ctx.alive()) return;
     var txs = res.items || [];
     panel.innerHTML =
-      '<div class="page-head-info mb-12">最近 ' + txs.length + ' 笔成交 / 下架记录' + (monitorId ? '（已按监控项筛选）' : '') + ' · 演示数据源为模拟成交；闲鱼数据源将挂牌消失记为估算成交</div>' +
+      '<div class="page-head-info mb-12">最近 ' + txs.length + ' 笔成交 / 下架记录' + (monitorId ? '（已按监控项筛选）' : '') + ' · 闲鱼数据源通过商品详情区分「卖掉了」与「已下架」，不再把下架计入成交</div>' +
       (txs.length
         ? '<div>' + txs.map(function (tx) { return components.txRow(tx, { hideMonitor: !!monitorId }); }).join('') + '</div>'
-        : '<div class="empty"><div class="empty-icon">' + icon('swap') + '</div><strong>暂无成交记录</strong><span>巡检发现挂牌下架/成交后，会在这里记录成交价格。</span></div>');
+        : '<div class="empty"><div class="empty-icon">' + icon('swap') + '</div><strong>暂无成交记录</strong><span>巡检确认商品真实成交或下架后，会在这里记录。</span></div>');
   };
 
   // ======================================================================
@@ -244,7 +296,7 @@
       panel.innerHTML = runs.length
         ? '<div class="page-head-info mb-12">最近 ' + runs.length + ' 次巡检 · 点击某一行查看该次运行日志</div>' +
           '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-            '<th>开始时间</th><th>监控项</th><th>状态</th><th class="num">耗时</th><th class="num">商品</th><th class="num">新增</th><th class="num">调价</th><th class="num">成交/下架</th><th>触发</th><th>说明</th>' +
+            '<th>开始时间</th><th>监控项</th><th>状态</th><th class="num">耗时</th><th class="num">商品</th><th class="num">新增</th><th class="num">调价</th><th class="num">结束挂牌</th><th>触发</th><th>说明</th>' +
           '</tr></thead><tbody>' +
           runs.map(function (r) {
             return '<tr class="clickable" data-run-open="' + r.id + '">' +
@@ -450,7 +502,11 @@
     var kv = [
       ['调度循环', schedText + '（每 ' + status.tick_seconds + ' 秒检查到期任务）'],
       ['活跃时段', status.in_active_hours ? '当前在活跃时段内' : '当前为夜间休眠，到点自动恢复'],
-      ['当前任务', status.running && status.current ? '正在巡检「' + esc(status.current.monitor_name) + '」（#' + status.current.run_id + '）' : '空闲'],
+      ['当前任务', status.running && status.current
+        ? (status.current.task === 'recheck'
+          ? '正在核实待定记录「' + esc(status.current.monitor_name) + '」（' + fmtInt(status.current.checked || 0) + '/' + fmtInt(status.current.total || 0) + '）'
+          : '正在巡检「' + esc(status.current.monitor_name) + '」（#' + esc(status.current.run_id) + '）')
+        : '空闲'],
       ['风控冷却', cooldownText],
       ['今日请求预算', fmtInt(b.used) + ' / ' + (b.limit ? fmtInt(b.limit) : '不限') + (b.limit ? '（剩余 ' + fmtInt(b.remaining) + ' 次，仅统计闲鱼请求）' : '')],
       ['下次计划巡检', status.next_crawl_at ? fmtTime(status.next_crawl_at) + '（' + timeAgo(status.next_crawl_at) + '）' : '暂无（没有启用的监控项）'],

@@ -61,7 +61,7 @@
 
     var kpis =
       kpi('在售挂牌', fmtInt(s.active_listings), 'tag', 'orange', '24h 新增 <b>' + fmtInt(s.new_24h) + '</b> 条') +
-      kpi('24h 成交 / 下架', fmtInt(s.sold_24h), 'swap', 'blue', '成交均价 <b>' + fmtMoney(s.tx_avg_24h) + '</b>') +
+      kpi('24h 成交', fmtInt(s.sold_24h), 'swap', 'blue', '下架 ' + fmtInt(s.delisted_24h || 0) + ' 条 · 成交均价 <b>' + fmtMoney(s.tx_avg_24h) + '</b>') +
       kpi('监控品类', fmtInt(s.monitors_total), 'radar', 'purple', fmtInt(s.monitors_enabled) + ' 个启用 · 收藏 ' + fmtInt(s.favorite_monitors) + ' 个') +
       kpi('收藏关注', fmtInt(s.favorites_total), 'star', 'warn', '品类 ' + fmtInt(s.favorite_monitors) + ' · 商品 ' + fmtInt(s.favorite_listings)) +
       kpi('达到目标价', fmtInt(s.target_hits), 'bolt', 'green', s.target_hits > 0 ? '价格 ≤ 目标价的在售挂牌数' : '暂无挂牌低于或等于目标价');
@@ -90,7 +90,7 @@
     var txs = activity.items || [];
     var txHtml = txs.length
       ? '<div>' + txs.map(function (tx) { return components.txRow(tx); }).join('') + '</div>'
-      : '<div class="empty"><div class="empty-icon">' + icon('swap') + '</div><strong>暂无成交记录</strong><span>巡检发现挂牌下架/成交后，会记录在这里。</span></div>';
+      : '<div class="empty"><div class="empty-icon">' + icon('swap') + '</div><strong>暂无成交记录</strong><span>巡检确认挂牌成交或下架后，会记录在这里。</span></div>';
 
     var monitorSection = monitors.length
       ? '<section class="stack">' +
@@ -108,7 +108,7 @@
         '<div class="kpi-grid">' + kpis + '</div>' +
         '<div class="section-grid">' +
           '<section class="card"><div class="card-head"><div><div class="card-title">' + icon('bolt') + '目标价提醒</div><div class="card-sub">在售价格 ≤ 目标价的挂牌商品（按价差从大到小' + (s.target_hits > hits.length ? '，显示前 ' + hits.length + ' 条' : '') + '）</div></div><span class="badge good">' + fmtInt(s.target_hits) + ' 条</span></div>' + hitsHtml + '</section>' +
-          '<section class="card"><div class="card-head"><div><div class="card-title">' + icon('swap') + '最近成交</div><div class="card-sub">成交 / 下架事件的最新价格记录</div></div><a class="btn ghost sm" href="#/activity">全部动态</a></div>' + txHtml + '</section>' +
+          '<section class="card"><div class="card-head"><div><div class="card-title">' + icon('swap') + '最近成交</div><div class="card-sub">已区分真实成交与已下架的最新动态</div></div><a class="btn ghost sm" href="#/activity">全部动态</a></div>' + txHtml + '</section>' +
         '</div>' +
         monitorSection +
       '</div>';
@@ -227,7 +227,7 @@
     }
     var tab = ['chart', 'listings', 'deals', 'frequency', 'runs'].indexOf(ctx.query.tab) >= 0 ? ctx.query.tab : 'chart';
     var range = ['24h', '7d', '30d', 'all'].indexOf(ctx.query.range) >= 0 ? ctx.query.range : '7d';
-    var listStatus = ['active', 'sold', 'excluded', 'all'].indexOf(ctx.query.status) >= 0 ? ctx.query.status : 'active';
+    var listStatus = ['active', 'sold', 'delisted', 'unverified', 'excluded', 'all'].indexOf(ctx.query.status) >= 0 ? ctx.query.status : 'active';
     var listSort = ['price_asc', 'price_desc', 'newest', 'want', 'first_seen'].indexOf(ctx.query.sort) >= 0 ? ctx.query.sort : 'price_asc';
     var listFav = ctx.query.fav === '1';
     var LIST_LIMIT = 30;
@@ -263,8 +263,8 @@
       { label: '在售均价', icon: 'trend-up', value: fmtMoney(s.avg_price), sub: s.samples ? deltaChip(s.delta_amount, s.delta_pct) + ' 较上次采样' : '尚无行情采样', cls: 'orange' },
       { label: '在售最低价', icon: 'bolt', value: fmtMoney(s.min_price), sub: m.lowest_listing ? truncate(m.lowest_listing.title, 22) : '暂无在售挂牌', cls: 'purple' },
       { label: '成交均价', icon: 'swap', value: fmtMoney(s.sold_avg_price), sub: '24h 成交 ' + fmtInt(f.ended_24h || 0) + ' 笔 · 均价 ' + fmtMoney(f.tx_avg_24h), cls: 'blue' },
-      { label: '在售挂牌', icon: 'tag', value: fmtInt(s.active_count || 0), sub: '24h 新增 ' + fmtInt(m.new_24h || 0) + ' · 成交/下架 ' + fmtInt(m.sold_24h || 0), cls: '' },
-      { label: '买卖频率（条/日）', icon: 'activity', value: fmtNum(f.new_per_day_7d, 1) + ' <span class="unit">/</span> ' + fmtNum(f.ended_per_day_7d, 1), sub: '新增 / 成交（7 日均）· 换手 ' + fmtPct(f.turnover_per_day_pct, 1), cls: '' },
+      { label: '在售挂牌', icon: 'tag', value: fmtInt(s.active_count || 0), sub: '24h 新增 ' + fmtInt(m.new_24h || 0) + ' · 成交 ' + fmtInt(m.sold_24h || 0) + ' · 下架 ' + fmtInt(m.delisted_24h || 0), cls: '' },
+      { label: '买卖频率（条/日）', icon: 'activity', value: fmtNum(f.new_per_day_7d, 1) + ' <span class="unit">/</span> ' + fmtNum(f.ended_per_day_7d, 1), sub: '新增 / 成交（7 日均）· 下架 ' + fmtNum(f.delisted_7d || 0, 0) + ' 条 · 换手 ' + fmtPct(f.turnover_per_day_pct, 1), cls: '' },
       { label: '目标价', icon: 'check', value: m.target_price !== null && m.target_price !== undefined ? fmtMoney(m.target_price) : '未设置', sub: m.target_price !== null && m.target_price !== undefined ? (m.below_target > 0 ? '<span class="link" data-tab-jump="listings">' + m.below_target + ' 条挂牌 ≤ 目标价</span>' : '暂无挂牌 ≤ 目标价') : '在编辑监控项里设置目标价', cls: (m.target_price !== null && m.target_price !== undefined && m.below_target > 0) ? 'blue' : '' }
     ].map(function (c) {
       return '<div class="stat-card"><div class="stat-label">' + icon(c.icon) + esc(c.label) + '</div>' +
@@ -398,7 +398,7 @@
             (series && series.target_price !== null && series.target_price !== undefined ? '<span class="lg-item"><i class="lg-swatch dashed" style="color:#10b981"></i>目标价 ' + fmtMoney(series.target_price) + '</span>' : '') +
           '</div>' +
           '<div class="chart-wrap" id="main-chart"></div>' +
-          '<div class="chart-note">' + icon('info', 'xs') + ' 成交均价为该时间桶内成交/下架记录的平均价' + (m.source === 'demo' ? '（演示数据源为模拟估算）' : '（闲鱼数据源根据挂牌下架事件估算，并标注 estimated）') + '。</div>' +
+          '<div class="chart-note">' + icon('info', 'xs') + ' 成交均价为该时间桶内真实成交记录的平均价，不含已下架挂牌' + (m.source === 'demo' ? '（演示数据源为模拟成交）' : '（闲鱼数据源通过商品详情确认「卖掉了」后计入）') + '。</div>' +
         '</div>' +
         '<div class="card mt-16">' +
           '<div class="card-head"><div><div class="card-title">' + icon('activity') + '区间概览</div><div class="card-sub">' + ({ '24h': '最近 24 小时', '7d': '最近 7 天', '30d': '最近 30 天', 'all': '全部历史' }[range]) + ' · ' + fmtInt(samples) + ' 个采样点</div></div></div>' +
@@ -441,6 +441,8 @@
             '<div class="segmented">' +
               '<button type="button" class="' + (listStatus === 'active' ? 'active' : '') + '" data-status="active">在售 ' + fmtInt(m.counts.active) + '</button>' +
               '<button type="button" class="' + (listStatus === 'sold' ? 'active' : '') + '" data-status="sold">已成交 ' + fmtInt(m.counts.sold) + '</button>' +
+              (m.counts.delisted ? '<button type="button" class="' + (listStatus === 'delisted' ? 'active' : '') + '" data-status="delisted">已下架 ' + fmtInt(m.counts.delisted) + '</button>' : '') +
+              (m.counts.unverified ? '<button type="button" class="' + (listStatus === 'unverified' ? 'active' : '') + '" data-status="unverified">待核实 ' + fmtInt(m.counts.unverified) + '</button>' : '') +
               (m.counts.excluded ? '<button type="button" class="' + (listStatus === 'excluded' ? 'active' : '') + '" data-status="excluded">已排除 ' + fmtInt(m.counts.excluded) + '</button>' : '') +
               '<button type="button" class="' + (listStatus === 'all' ? 'active' : '') + '" data-status="all">全部</button>' +
             '</div>' +
@@ -454,6 +456,9 @@
             '</select>' +
             '<div class="search-box" style="flex:1 1 180px;min-width:150px">' + icon('search') + '<input class="input sm" id="listings-q" type="search" placeholder="搜索标题 / 卖家 / 地区" value="' + esc(ctx.query.q || '') + '" autocomplete="off"></div>' +
             '<button type="button" class="btn sm ' + (listFav ? 'primary' : 'ghost') + '" id="listings-fav-toggle" title="只看收藏的商品">' + icon('star', 'xs') + '<span>仅收藏</span></button>' +
+            (m.counts.unverified
+              ? '<button type="button" class="btn sm primary" data-action="recheck-ended" title="每批最多核实 20 条，完成后可再次点击继续（拟人节奏）">' + icon('shield', 'xs') + '<span>核实下一批（剩余 ' + fmtInt(m.counts.unverified) + '）</span></button>'
+              : '') +
             (m.source === 'xianyu'
               ? '<label class="lr-select-all-wrap" id="listings-select-all-wrap" title="勾选/取消当前已加载的在售挂牌" style="display:none"><input type="checkbox" id="listings-select-all"><span>全选已加载</span></label>' +
                 '<span class="card-sub" id="listings-selected-info" style="white-space:nowrap"></span>' +
@@ -619,18 +624,23 @@
       if (!ctx.alive()) return;
       var txs = txRes.items || [];
       var statsRow = '<div class="freq-stats">' +
-        '<div class="freq-chip"><div class="fc-label">24h 成交/下架</div><div class="fc-value">' + fmtInt(f.ended_24h || 0) + '<small>笔</small></div></div>' +
+        '<div class="freq-chip"><div class="fc-label">24h 成交</div><div class="fc-value">' + fmtInt(f.ended_24h || 0) + '<small>笔</small></div></div>' +
+        '<div class="freq-chip"><div class="fc-label">24h 下架</div><div class="fc-value">' + fmtInt(f.delisted_24h || 0) + '<small>条</small></div></div>' +
         '<div class="freq-chip"><div class="fc-label">24h 成交均价</div><div class="fc-value">' + fmtMoney(f.tx_avg_24h) + '</div></div>' +
-        '<div class="freq-chip"><div class="fc-label">7 日成交/下架</div><div class="fc-value">' + fmtInt(f.ended_7d || 0) + '<small>笔</small></div></div>' +
+        '<div class="freq-chip"><div class="fc-label">7 日成交</div><div class="fc-value">' + fmtInt(f.ended_7d || 0) + '<small>笔</small></div></div>' +
+        '<div class="freq-chip"><div class="fc-label">7 日下架</div><div class="fc-value">' + fmtInt(f.delisted_7d || 0) + '<small>条</small></div></div>' +
         '<div class="freq-chip"><div class="fc-label">7 日成交均价</div><div class="fc-value">' + fmtMoney(f.tx_avg_7d) + '</div></div>' +
         '<div class="freq-chip"><div class="fc-label">平均成交周期</div><div class="fc-value">' + (f.avg_days_to_sell !== null && f.avg_days_to_sell !== undefined ? fmtNum(f.avg_days_to_sell, 1) + '<small>天</small>' : '—') + '</div></div>' +
       '</div>';
       var dealsBody = txs.length
         ? '<div>' + txs.map(function (tx) { return components.txRow(tx, { hideMonitor: true }); }).join('') + '</div>'
-        : '<div class="empty"><div class="empty-icon">' + icon('swap') + '</div><strong>暂无成交记录</strong><span>巡检发现挂牌从在售列表消失时，会记录为成交/下架并估算成交价。</span></div>';
+        : '<div class="empty"><div class="empty-icon">' + icon('swap') + '</div><strong>暂无成交或下架记录</strong><span>巡检确认挂牌真实成交或下架后，会在这里按状态分别记录。</span></div>';
+      var recheckBtn = m.counts.unverified
+        ? '<button type="button" class="btn sm ghost" data-action="recheck-ended" title="每批最多核实 20 条，完成后可再次点击继续（拟人节奏）">' + icon('shield', 'xs') + '<span>核实下一批（剩余 ' + fmtInt(m.counts.unverified) + '）</span></button>'
+        : '';
       panel.innerHTML =
         '<div class="card">' +
-          '<div class="card-head"><div><div class="card-title">' + icon('swap') + '成交价格记录</div><div class="card-sub">共 ' + fmtInt(txs.length) + ' 笔' + (m.source === 'demo' ? ' · 演示数据源：成交由下架事件模拟生成' : ' · 闲鱼数据源：挂牌消失视为成交/下架，价格为最后一次观测价，标记为估算') + '</div></div></div>' +
+          '<div class="card-head"><div><div class="card-title">' + icon('swap') + '成交与下架记录</div><div class="card-sub">共 ' + fmtInt(txs.length) + ' 条' + (m.source === 'demo' ? ' · 演示数据源：成交由下架事件模拟生成' : ' · 闲鱼数据源：通过商品详情区分「卖掉了」与「已下架」；下架不计入成交') + '</div></div>' + recheckBtn + '</div>' +
           statsRow +
           dealsBody +
         '</div>';
@@ -641,12 +651,13 @@
       panel.innerHTML =
         '<div class="card">' +
           '<div class="card-head">' +
-            '<div><div class="card-title">' + icon('activity') + '买卖频率分析</div><div class="card-sub">新增 = 首次发现的挂牌；成交/下架 = 从在售中消失并记录为成交的挂牌</div></div>' +
+            '<div><div class="card-title">' + icon('activity') + '买卖频率分析</div><div class="card-sub">新增 = 首次发现的挂牌；成交 = 商品详情确认卖掉了；下架单独统计，不计入成交</div></div>' +
             rangeSeg(range, 'set-range') +
           '</div>' +
           '<div class="freq-stats">' +
             '<div class="freq-chip"><div class="fc-label">7 日均新增</div><div class="fc-value">' + fmtNum(f.new_per_day_7d, 1) + '<small>条/日</small></div></div>' +
-            '<div class="freq-chip"><div class="fc-label">7 日均成交/下架</div><div class="fc-value">' + fmtNum(f.ended_per_day_7d, 1) + '<small>条/日</small></div></div>' +
+            '<div class="freq-chip"><div class="fc-label">7 日均成交</div><div class="fc-value">' + fmtNum(f.ended_per_day_7d, 1) + '<small>条/日</small></div></div>' +
+            '<div class="freq-chip"><div class="fc-label">7 日均下架</div><div class="fc-value">' + fmtNum(f.delisted_per_day_7d || 0, 1) + '<small>条/日</small></div></div>' +
             '<div class="freq-chip"><div class="fc-label">成交 / 新增 比</div><div class="fc-value">' + fmtNum(f.sold_to_new_ratio, 2) + '</div></div>' +
             '<div class="freq-chip"><div class="fc-label">日换手率</div><div class="fc-value">' + fmtPct(f.turnover_per_day_pct, 1) + '</div></div>' +
             '<div class="freq-chip"><div class="fc-label">平均成交周期</div><div class="fc-value">' + (f.avg_days_to_sell !== null && f.avg_days_to_sell !== undefined ? fmtNum(f.avg_days_to_sell, 1) + '<small>天</small>' : '—') + '</div></div>' +
@@ -655,10 +666,10 @@
             '<div class="freq-chip"><div class="fc-label">7 日成交均价</div><div class="fc-value">' + fmtMoney(f.tx_avg_7d) + '</div></div>' +
           '</div>' +
           '<div class="freq-charts">' +
-            '<div><div class="freq-chart-title">新增挂牌 vs 成交/下架数量（' + ({ hour: '每小时', '6h': '每 6 小时', day: '每天' }[(series && series.bucket) || 'day']) + '）</div><div class="chart-wrap" id="freq-bar-new"></div></div>' +
+            '<div><div class="freq-chart-title">新增挂牌 vs 成交数量（' + ({ hour: '每小时', '6h': '每 6 小时', day: '每天' }[(series && series.bucket) || 'day']) + '）</div><div class="chart-wrap" id="freq-bar-new"></div></div>' +
             '<div><div class="freq-chart-title">在售挂牌数量变化</div><div class="chart-wrap" id="freq-active-bar"></div></div>' +
           '</div>' +
-          '<div class="chart-note">' + icon('info', 'xs') + ' 「成交/新增 比」大于 1 表示去化快于新增（偏卖方市场），小于 1 表示供给增加（偏买方市场）；「平均成交周期」为挂牌首次发现到成交/下架的平均天数。</div>' +
+          '<div class="chart-note">' + icon('info', 'xs') + ' 「成交/新增 比」大于 1 表示去化快于新增（偏卖方市场），小于 1 表示供给增加（偏买方市场）；「平均成交周期」为挂牌首次发现到真实成交的平均天数，已下架不参与计算。</div>' +
         '</div>';
 
       var fPoints = (series && series.points) || [];
@@ -666,7 +677,7 @@
       var xTip = function (p) { return Radar.bucketTooltip((series && series.bucket) || 'day', p); };
       RadarCharts.mountBar('freq-bar-new', {
         height: 230, points: fPoints,
-        bars: [{ key: 'new_count', label: '新增挂牌', color: '#ff8f2e' }, { key: 'sold_count', label: '成交/下架', color: '#2f7cf6' }],
+        bars: [{ key: 'new_count', label: '新增挂牌', color: '#ff8f2e' }, { key: 'sold_count', label: '成交', color: '#2f7cf6' }],
         xLabel: xAxis, xTooltip: xTip,
         tooltipExtra: function (p) { return [{ label: '区间采样点', value: p.samples + ' 个' }]; },
         formatValue: function (v) { return fmtInt(v) + ' 条'; },
@@ -697,7 +708,7 @@
       }
       var runsTable = runs.length
         ? '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-            '<th>开始时间</th><th>状态</th><th class="num">耗时</th><th class="num">页数</th><th class="num">商品</th><th class="num">新增</th><th class="num">调价</th><th class="num">成交/下架</th><th>触发</th><th>说明</th>' +
+            '<th>开始时间</th><th>状态</th><th class="num">耗时</th><th class="num">页数</th><th class="num">商品</th><th class="num">新增</th><th class="num">调价</th><th class="num">结束挂牌</th><th>触发</th><th>说明</th>' +
           '</tr></thead><tbody>' +
           runs.map(function (r) {
             return '<tr class="clickable' + (r.id === selectedRunId ? ' selected-run' : '') + '" data-action="open-run" data-run="' + r.id + '">' +
@@ -749,6 +760,24 @@
       onDeleted: function () { location.hash = '#/monitors'; }
     });
     Radar.currentActions = Object.assign({}, currentActions, baseActions, {
+      'recheck-ended': async function (el) {
+        if (el.disabled) return;
+        el.disabled = true;
+        var original = el.innerHTML;
+        el.innerHTML = '<span class="spinner"></span><span>正在核实…</span>';
+        try {
+          var res = await Radar.api.recheckEnded(id, { limit: 20 });
+          var r = res.result || {};
+          if (res.crawler) { Radar.state.status = res.crawler; Radar.updateChrome(res.crawler); }
+          var msg = r.message || ('已核实 ' + (r.checked || 0) + ' 条：成交 ' + (r.sold || 0) + '，下架 ' + (r.delisted || 0));
+          Radar.toast(msg, r.status === 'blocked' ? 'warn' : 'success', 6500);
+          if (ctx.alive()) Radar.refreshRoute({ scroll: false });
+        } catch (err) {
+          el.disabled = false;
+          el.innerHTML = original;
+          Radar.toast(err.message || '核实待定记录失败', 'error', 6000);
+        }
+      },
       'ai-suggest': function () {
         var ids = aiSelectedIds();
         if (tab === 'listings' && ids.length) {

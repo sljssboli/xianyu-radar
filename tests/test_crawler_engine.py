@@ -7,7 +7,6 @@ from datetime import datetime, timedelta
 import pytest
 
 from app import repository, seed
-from app.config import AppSettings
 from app.crawler import (
     CrawlerBudgetExceeded,
     CrawlerBusy,
@@ -71,6 +70,22 @@ class SlowSource(BaseSource):
     async def fetch_page(self, monitor, page, ctx: CrawlContext) -> CrawlPage:
         await asyncio.sleep(0.05)
         return CrawlPage(items=[ListingDTO("slow-1", "慢速商品", 100.0)], has_more=False)
+
+
+class StatusSource(ScriptedSource):
+    def __init__(self, pages, statuses):
+        super().__init__(pages)
+        self.statuses = statuses
+        self.status_calls: list[str] = []
+
+    async def fetch_item_status(self, item_id: str, ctx: CrawlContext) -> str:
+        if self.requires_network:
+            await ctx.before_request()
+        self.status_calls.append(item_id)
+        outcome = self.statuses[item_id]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
 
 def dto(item_id: str, price: float, title: str | None = None) -> ListingDTO:
@@ -350,7 +365,7 @@ def test_price_sorted_truncated_window_marks_missing_listings_sold(app_settings,
     engine, _ = make_engine(db, app_settings, clock, first_source)
     assert run(engine.run_monitor(monitor["id"]))["status"] == "success"
 
-    # 结果仍有下一页（complete=False）：B/C/D 落在已扫描的价格区间内却消失 → 判定成交/下架；
+    # 结果仍有下一页（complete=False）：B/C/D 落在已扫描的价格区间内却消失 → 进入结束候选；
     # K 与窗口边界同价（可能与窗口末端商品互换位置）、H 高于边界 → 都保持 active
     second_source = ScriptedSource(
         [
@@ -407,6 +422,119 @@ def test_non_price_sorted_truncated_window_keeps_missing_listings_active(app_set
             for r in conn.execute("SELECT platform_item_id, status FROM listings WHERE monitor_id = ?", (monitor["id"],))
         }
     assert statuses["B"] == "active" and statuses["C"] == "active"
+
+
+def test_detail_status_separates_sold_delisted_and_online(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock)
+    first_source = ScriptedSource(
+        [CrawlPage(items=[dto("A", 500.0), dto("B", 600.0), dto("C", 700.0), dto("D", 800.0)], has_more=False)]
+    )
+    engine, _ = make_engine(db, app_settings, clock, first_source)
+    assert run(engine.run_monitor(monitor["id"]))["status"] == "success"
+
+    clock.advance(minutes=31)
+    second_source = StatusSource(
+        [CrawlPage(items=[dto("A", 500.0)], has_more=False)],
+        {"B": "sold", "C": "delisted", "D": "online"},
+    )
+    engine, _ = make_engine(db, app_settings, clock, second_source)
+    record = run(engine.run_monitor(monitor["id"]))
+    assert record["status"] == "success"
+    assert second_source.status_calls == ["B", "C", "D"]
+    assert record["details"]["detail_checked"] == 3
+    assert record["details"]["applied"]["ended_items"] == 2
+    assert record["details"]["applied"]["sold_items"] == 1
+    assert record["details"]["applied"]["delisted_items"] == 1
+
+    with db.session() as conn:
+        rows = {
+            r["platform_item_id"]: r["status"]
+            for r in conn.execute("SELECT platform_item_id, status FROM listings WHERE monitor_id = ?", (monitor["id"],))
+        }
+        txs = {
+            r["platform_item_id"]: r["kind"]
+            for r in conn.execute(
+                "SELECT l.platform_item_id, t.kind FROM transactions t JOIN listings l ON l.id = t.listing_id "
+                "WHERE t.monitor_id = ?",
+                (monitor["id"],),
+            )
+        }
+        latest = conn.execute(
+            "SELECT sold_count FROM snapshots WHERE monitor_id = ? ORDER BY id DESC LIMIT 1", (monitor["id"],)
+        ).fetchone()
+    assert rows == {"A": "active", "B": "sold", "C": "delisted", "D": "active"}
+    assert txs == {"B": "sold", "C": "delisted"}
+    assert latest["sold_count"] == 1
+
+
+def test_detail_challenge_stops_and_keeps_unchecked_listings_active(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock)
+    first_source = ScriptedSource([CrawlPage(items=[dto("A", 500.0), dto("B", 600.0), dto("C", 700.0)], has_more=False)])
+    engine, _ = make_engine(db, app_settings, clock, first_source)
+    assert run(engine.run_monitor(monitor["id"]))["status"] == "success"
+
+    clock.advance(minutes=31)
+    second_source = StatusSource(
+        [CrawlPage(items=[dto("A", 500.0)], has_more=False)],
+        {"B": "sold", "C": ChallengeDetected("RGV587 风控")},
+    )
+    engine, _ = make_engine(db, app_settings, clock, second_source)
+    blocked = run(engine.run_monitor(monitor["id"]))
+    assert blocked["status"] == "blocked"
+    assert blocked["details"]["cooldown_until"] is not None
+    assert second_source.status_calls == ["B", "C"]
+    with db.session() as conn:
+        rows = {
+            r["platform_item_id"]: r["status"]
+            for r in conn.execute("SELECT platform_item_id, status FROM listings WHERE monitor_id = ?", (monitor["id"],))
+        }
+    assert rows == {"A": "active", "B": "sold", "C": "active"}
+
+
+def test_recheck_unverified_reclassifies_legacy_records(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock)
+    first_source = ScriptedSource(
+        [CrawlPage(items=[dto("A", 500.0), dto("B", 600.0), dto("C", 700.0)], has_more=False)]
+    )
+    engine, _ = make_engine(db, app_settings, clock, first_source)
+    assert run(engine.run_monitor(monitor["id"]))["status"] == "success"
+    iso = clock.now.isoformat(timespec="seconds")
+    with db.session() as conn:
+        conn.execute(
+            "UPDATE listings SET status = 'unverified', ended_at = ?, ended_price = price, estimated = 1 "
+            "WHERE monitor_id = ?",
+            (iso, monitor["id"]),
+        )
+        conn.execute(
+            "INSERT INTO transactions(monitor_id, listing_id, title, price, kind, estimated, occurred_at) "
+            "SELECT monitor_id, id, title, price, 'unverified', 1, ? FROM listings WHERE monitor_id = ?",
+            (iso, monitor["id"]),
+        )
+
+    source = StatusSource([], {"A": "sold", "B": "delisted", "C": "online"})
+    engine, _ = make_engine(db, app_settings, clock, source)
+    result = run(engine.recheck_unverified(monitor["id"], limit=20))
+    assert result["status"] == "success"
+    assert result["checked"] == 3
+    assert result["sold"] == 1 and result["delisted"] == 1 and result["online"] == 1
+    with db.session() as conn:
+        statuses = {
+            r["platform_item_id"]: r["status"]
+            for r in conn.execute("SELECT platform_item_id, status FROM listings WHERE monitor_id = ?", (monitor["id"],))
+        }
+        tx_kinds = {
+            r["platform_item_id"]: r["kind"]
+            for r in conn.execute(
+                "SELECT l.platform_item_id, t.kind FROM transactions t JOIN listings l ON l.id = t.listing_id "
+                "WHERE t.monitor_id = ?",
+                (monitor["id"],),
+            )
+        }
+    assert statuses == {"A": "sold", "B": "delisted", "C": "active"}
+    assert tx_kinds == {"A": "sold", "B": "delisted"}
 
 
 def test_busy_while_running_and_missing_monitor(app_settings, db):

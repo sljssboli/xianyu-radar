@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | 随机桌面浏览器标识 | `app/sources/xianyu.py` `USER_AGENTS` | 每个新会话从未被标记为自动化的桌面 Chrome / Edge UA 中随机选择；不使用 `HeadlessChrome` 等明显标识 |
 | 会话预热 | `XianyuSource._warmup` | 新会话第一次巡检先以文档导航方式访问 `https://www.goofish.com/` 首页，随机停顿后再调用搜索接口 |
-| 请求头完整 | `_ensure_client` / `_mtop_call` | 按请求类型分别设置 `Accept`、`Accept-Language`、`Referer`（对应关键词的搜索页）、`Origin`、`Sec-Fetch-Dest/Mode/Site/User`、`Cache-Control` 等 |
+| 请求头完整 | `_ensure_client` / `_mtop_call` / `_mtop_detail_call` | 按请求类型分别设置 `Accept`、`Accept-Language`、`Referer`（搜索页或对应商品详情页）、`Origin`、`Sec-Fetch-Dest/Mode/Site/User`、`Cache-Control` 等；商品详情用于核实成交与下架状态 |
 | 会话复用 | `_ensure_client` | 同一 Cookie 指纹下复用同一个 `httpx.AsyncClient`（Cookie、连接、`_m_h5_tk` 令牌），不每次新建连接；仅在搜索请求出现传输层连接失败时关闭旧会话并重建（见 2.4） |
 | 会话轮换 | `_maybe_rotate` | 会话请求数达到 `session_rotate_after`（默认 40）后主动关闭连接并重新走首页预热；失败风控冷却结束后同样强制重建会话 |
 
@@ -27,10 +27,11 @@
 | --- | --- | --- |
 | 巡检后休息 | `min_delay_seconds` / `max_delay_seconds`（3 / 8 秒） | 两个网络巡检之间至少等待该区间的随机值（引擎级 `_next_allowed_at`），调度器不会立刻发起下一次网络请求 |
 | 翻页停顿 | `page_delay_min_seconds` / `page_delay_max_seconds`（5 / 12 秒） | 每页解析完成后、请求下一页前随机停顿，模拟滚动阅读 |
+| 详情核实停顿 | `min_delay_seconds` / `max_delay_seconds`（3 / 8 秒） | 核实消失挂牌的真实状态时，两条商品详情请求之间随机停顿；核实旧“待核实”记录同样遵守该节奏 |
 | 长休息 | `long_break_every` / `long_break_minutes`（20 次 / 2 分钟） | 连续请求达到阈值后暂停 `2 分钟 × U(0.85, 1.15)`，之后计数清零 |
 | 调度抖动 | `jitter_pct`（20%） | 下次巡检时间 = 巡检间隔 × (1 ± 20%)，并叠加随机 0~5 分钟；避免每天固定整点请求 |
 | 活跃时段 | `active_start` / `active_end`（07:30 ~ 23:30） | 夜间休眠不发起巡检；若下次时间落在休眠段，顺延到下一个活跃时段开始 + 随机 0~15 分钟；支持跨午夜时段 |
-| 每日预算 | `daily_request_limit`（240 次/日） | 只统计闲鱼请求（包含首页预热与搜索）；耗尽后当日停止访问，调度器也跳过网络数据源 |
+| 每日预算 | `daily_request_limit`（240 次/日） | 统计全部闲鱼请求（包含首页预热、搜索与商品详情状态核实）；耗尽后当日停止访问，调度器也跳过网络数据源 |
 | 分页上限 | `max_pages_cap`（3）/ 每监控项 `max_pages`（默认 2，范围 1~3） | 单品类最多翻少量页面（每页 30 条） |
 
 ### 2.3 平台校验检测

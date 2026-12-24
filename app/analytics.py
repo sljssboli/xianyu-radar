@@ -180,6 +180,8 @@ def compute_frequency_summary(
     avg_days_to_sell: float | None,
     tx_avg_24h: float | None,
     tx_avg_7d: float | None,
+    delisted_24h: int = 0,
+    delisted_7d: int = 0,
 ) -> dict[str, Any]:
     ratio = round(ended_7d / new_7d, 2) if new_7d > 0 else (round(float(ended_7d), 2) if ended_7d else 0.0)
     turnover = None
@@ -189,10 +191,13 @@ def compute_frequency_summary(
         "active_now": active_now,
         "new_24h": new_24h,
         "ended_24h": ended_24h,
+        "delisted_24h": delisted_24h,
         "new_7d": new_7d,
         "ended_7d": ended_7d,
+        "delisted_7d": delisted_7d,
         "new_per_day_7d": round(new_7d / 7.0, 2),
         "ended_per_day_7d": round(ended_7d / 7.0, 2),
+        "delisted_per_day_7d": round(delisted_7d / 7.0, 2),
         "sold_to_new_ratio": ratio,
         "turnover_per_day_pct": turnover,
         "avg_days_to_sell": _round(avg_days_to_sell, 1),

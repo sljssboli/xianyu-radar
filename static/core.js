@@ -245,6 +245,7 @@
     updateMonitor: function (id, body) { return request('PATCH', '/api/monitors/' + encodeURIComponent(id), body); },
     deleteMonitor: function (id) { return request('DELETE', '/api/monitors/' + encodeURIComponent(id)); },
     runMonitor: function (id) { return request('POST', '/api/monitors/' + encodeURIComponent(id) + '/run'); },
+    recheckEnded: function (id, body) { return request('POST', '/api/monitors/' + encodeURIComponent(id) + '/recheck-ended', body || {}); },
     favoriteMonitor: function (id, favorite) {
       var body = {};
       if (favorite !== undefined && favorite !== null) body.favorite = favorite;
@@ -399,8 +400,14 @@
     if (status.running) {
       cls = 'running';
       var cur = status.current || {};
-      text = '巡检中：' + (cur.monitor_name || '…');
-      sideText = '正在巡检「' + (cur.monitor_name || '…') + '」，其他任务会等待本次结束。';
+      if (cur.task === 'recheck') {
+        var progress = cur.total ? '（' + (cur.checked || 0) + '/' + cur.total + '）' : '';
+        text = '核实中：' + (cur.monitor_name || '…') + progress;
+        sideText = '正在核实「' + (cur.monitor_name || '…') + '」的待定记录' + progress + '，核实结束前巡检会等待。';
+      } else {
+        text = '巡检中：' + (cur.monitor_name || '…');
+        sideText = '正在巡检「' + (cur.monitor_name || '…') + '」，其他任务会等待本次结束。';
+      }
     } else if (status.cooldown_until) {
       cls = 'cooldown';
       text = '风控冷却 ' + fmtDurationSec(status.cooldown_remaining_seconds);

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import pytest
 
+from app.timeutil import local_now, to_iso
+
 
 def test_static_site_and_health(client):
     r = client.get("/api/health")
@@ -179,6 +181,44 @@ def test_transactions_activity_and_favorites_endpoints(client):
         assert listing["favorite_at"] is not None
         assert listing["delta_since_favorite"] == round(listing["display_price"] - listing["favorite_price"], 2)
         assert len(listing["history"]) > 0
+
+
+def test_delisted_listing_is_not_counted_as_sold(client, db):
+    now = local_now()
+    iso = to_iso(now)
+    before = client.get("/api/overview").json()["summary"]
+    with db.session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO listings(
+                monitor_id, platform_item_id, title, price, status, first_seen_at, last_seen_at,
+                ended_at, ended_price, estimated
+            ) VALUES (1, ?, ?, ?, 'delisted', ?, ?, ?, ?, 0)
+            """,
+            ("test-delisted-1", "测试已下架商品", 321.0, iso, iso, iso, 321.0),
+        )
+        listing_id = int(cur.lastrowid)
+        conn.execute(
+            "INSERT INTO transactions(monitor_id, listing_id, title, price, kind, estimated, occurred_at) "
+            "VALUES (1, ?, ?, ?, 'delisted', 0, ?)",
+            (listing_id, "测试已下架商品", 321.0, iso),
+        )
+
+    after = client.get("/api/overview").json()["summary"]
+    assert after["sold_24h"] == before["sold_24h"]
+    assert after["delisted_24h"] == before["delisted_24h"] + 1
+    assert after["tx_avg_24h"] == before["tx_avg_24h"]
+
+    detail = client.get("/api/monitors/1").json()
+    assert detail["counts"]["delisted"] == 1
+    delisted = client.get("/api/monitors/1/listings?status=delisted&limit=10").json()
+    assert delisted["total"] == 1
+    assert delisted["items"][0]["status"] == "delisted"
+    assert client.get("/api/monitors/1/listings?status=ended&limit=10").json()["total"] >= 1
+
+    activity = client.get("/api/activity?limit=200").json()["items"]
+    item = next(tx for tx in activity if tx["title"] == "测试已下架商品")
+    assert item["kind"] == "delisted"
 
 
 def test_exclude_listing_removes_from_active_and_stays_excluded(client):
@@ -423,7 +463,7 @@ def test_settings_and_cookie_management(client):
     r = client.get("/api/settings")
     assert r.status_code == 200
     data = r.json()
-    assert data["app"]["version"] == "1.0.10"
+    assert data["app"]["version"] == "1.0.11"
     assert "xianyu_cookie" not in data["crawler"]
     assert data["crawler"]["cookie_set"] is False
     assert data["crawler"]["cookie_source"] == "none"
