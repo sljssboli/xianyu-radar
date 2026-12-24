@@ -522,8 +522,9 @@
     }).join('') + '</div>';
   }
 
-  function crawlerFormHtml(c, defaults) {
+  function crawlerFormHtml(c, defaults, uaPresets) {
     c = c || {};
+    uaPresets = uaPresets || [];
     function num(idLabel, key, suffix, step, min, max, hint) {
       var val = c[key] !== undefined && c[key] !== null ? c[key] : (defaults ? defaults[key] : '');
       return '<div class="field"><label for="' + idLabel + '">' + esc(keyLabel(key)) + '</label>' +
@@ -540,6 +541,12 @@
         max_pages_cap: '最多翻页上限'
       }[key] || key;
     }
+    var uaValue = String(c.user_agent || '').trim();
+    var uaMatched = uaPresets.some(function (preset) { return preset.value === uaValue; });
+    var uaSelectValue = !uaValue ? '' : (uaMatched ? uaValue : '__custom');
+    var uaPresetOptions = uaPresets.map(function (preset) {
+      return '<option value="' + esc(preset.value) + '"' + (uaSelectValue === preset.value ? ' selected' : '') + '>' + esc(preset.label) + '</option>';
+    }).join('');
     return '' +
       '<div class="form-grid">' +
         '<div class="field"><label for="set-default-source">新监控项默认数据源</label>' +
@@ -565,6 +572,16 @@
         num('set-pages-cap', 'max_pages_cap', '页', '1', 1, 5, '单个监控项最多抓取页数的硬上限，每个监控项自身也可单独设置（1~3 页）。') +
         '<div class="field"><label for="set-start">活跃时段开始</label><input class="input" id="set-start" type="time" value="' + esc(c.active_start || '07:30') + '"><span class="hint">夜间休眠期间调度器不会发起巡检。</span></div>' +
         '<div class="field"><label for="set-end">活跃时段结束</label><input class="input" id="set-end" type="time" value="' + esc(c.active_end || '23:30') + '"><span class="hint">支持跨午夜时段，例如 22:00 ~ 06:00。</span></div>' +
+        '<div class="field full"><label for="set-user-agent-preset">User-Agent（浏览器标识）</label>' +
+          '<div class="row wrap" style="align-items:stretch">' +
+            '<select class="select" id="set-user-agent-preset" style="flex:0 1 260px">' +
+              '<option value=""' + (uaSelectValue === '' ? ' selected' : '') + '>自动（按 Cookie 固定一个桌面浏览器）</option>' +
+              uaPresetOptions +
+              '<option value="__custom"' + (uaSelectValue === '__custom' ? ' selected' : '') + '>自定义 User-Agent</option>' +
+            '</select>' +
+            '<input class="input" id="set-user-agent" maxlength="500" spellcheck="false" autocomplete="off" placeholder="留空自动；或粘贴完整 User-Agent" value="' + esc(uaValue) + '" style="flex:1 1 320px;min-width:220px">' +
+          '</div>' +
+          '<span class="hint">留空时同一 Cookie 固定使用同一个桌面浏览器 UA，不随会话轮换、退避重试或服务重启而跳变；选择预设或填写自定义 UA 后固定使用该值。保存后立即重置闲鱼会话。</span></div>' +
         '<div class="field full"><label class="switch"><input type="checkbox" id="set-warmup"' + (c.warmup_enabled ? ' checked' : '') + '><span class="switch-track"></span><span>请求搜索接口前先浏览闲鱼首页（会话预热）</span></label>' +
           '<span class="hint">直接调用搜索接口更容易被判定为机器行为；开启后新会话会先访问首页并短暂停顿，再发起搜索请求。</span></div>' +
         '<div class="field full"><div class="notice bad" id="crawler-form-error" style="display:none"></div></div>' +
@@ -584,6 +601,7 @@
     Radar.state.system = sys;
     var c = settings.crawler || {};
     var defaults = settings.defaults || {};
+    var uaPresets = settings.user_agent_presets || [];
     var appInfo = settings.app || {};
     var ai = settings.ai || {};
     var AI_PROVIDER_PRESETS = {
@@ -690,7 +708,7 @@
         // --------------------------------------------------- crawler params
         '<section class="card span-2">' +
           '<div class="card-head"><div><div class="card-title">' + icon('clock') + '拟人化巡检参数</div><div class="card-sub">通过随机间隔、翻页停顿、长休息、会话轮换与每日预算降低被平台识别为机器的概率</div></div></div>' +
-          '<div id="crawler-form">' + crawlerFormHtml(c, defaults) + '</div>' +
+          '<div id="crawler-form">' + crawlerFormHtml(c, defaults, uaPresets) + '</div>' +
           '<div class="form-actions">' +
             '<button type="button" class="btn primary" id="save-crawler-btn">' + icon('check') + '<span>保存巡检参数</span></button>' +
             '<button type="button" class="btn ghost" id="restore-crawler-btn">' + icon('refresh') + '<span>恢复为推荐值</span></button>' +
@@ -728,6 +746,30 @@
       Radar.state.status = st;
       if (statusBody) statusBody.innerHTML = statusCardHtml(st);
     });
+
+    function bindUserAgentPicker(root) {
+      var select = root.querySelector('#set-user-agent-preset');
+      var input = root.querySelector('#set-user-agent');
+      if (!select || !input) return;
+      select.addEventListener('change', function () {
+        if (select.value === '__custom') {
+          input.focus();
+          return;
+        }
+        input.value = select.value;
+      });
+      input.addEventListener('input', function () {
+        var val = input.value.trim();
+        if (!val) {
+          select.value = '';
+          return;
+        }
+        var matched = uaPresets.some(function (preset) { return preset.value === val; });
+        select.value = matched ? val : '__custom';
+      });
+    }
+
+    bindUserAgentPicker(ctx.root);
 
     function showProbeResult(res) {
       var box = ctx.root.querySelector('#probe-result');
@@ -781,7 +823,10 @@
         el.disabled = true;
         el.innerHTML = '<span class="spinner"></span><span>探测中…</span>';
         try {
-          var res = await Radar.api.testSource({ source: 'xianyu' });
+          var body = { source: 'xianyu' };
+          var uaEl = ctx.root.querySelector('#set-user-agent');
+          if (uaEl) body.user_agent = uaEl.value.trim();
+          var res = await Radar.api.testSource(body);
           showProbeResult(res);
         } catch (err) {
           showProbeResult({ ok: false, stage: 'error', message: err.message || '探测失败' });
@@ -800,6 +845,8 @@
         try {
           var body = { source: 'xianyu' };
           if (val) body.cookie = val;
+          var uaEl = ctx.root.querySelector('#set-user-agent');
+          if (uaEl) body.user_agent = uaEl.value.trim();
           var res = await Radar.api.testSource(body);
           showProbeResult(res);
         } catch (err) {
@@ -1065,9 +1112,12 @@
         daily_request_limit: num('daily_request_limit'),
         max_pages_cap: num('max_pages_cap'),
         active_start: root.querySelector('#set-start').value,
-        active_end: root.querySelector('#set-end').value
+        active_end: root.querySelector('#set-end').value,
+        user_agent: (root.querySelector('#set-user-agent') && root.querySelector('#set-user-agent').value || '').trim()
       };
       var errors = [];
+      if (payload.user_agent.length > 500) errors.push('User-Agent 不能超过 500 个字符');
+      if (/[\r\n]/.test(payload.user_agent)) errors.push('User-Agent 不能包含换行');
       var ranges = {
         min_delay_seconds: [0.5, 120], max_delay_seconds: [0.5, 300],
         page_delay_min_seconds: [0.5, 300], page_delay_max_seconds: [0.5, 600],
@@ -1126,7 +1176,8 @@
     restoreBtn.addEventListener('click', function () {
       var form = ctx.root.querySelector('#crawler-form');
       if (!form) return;
-      form.innerHTML = crawlerFormHtml(Object.assign({}, defaults, { default_source: c.default_source }), defaults);
+      form.innerHTML = crawlerFormHtml(Object.assign({}, defaults, { default_source: c.default_source }), defaults, uaPresets);
+      bindUserAgentPicker(form);
       showFormError('');
       Radar.toast('已恢复为推荐值，点击「保存巡检参数」后生效', 'info', 3000);
     });

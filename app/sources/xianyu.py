@@ -27,12 +27,43 @@ ITEM_STATUS_DELISTED = "已下架"
 ITEM_STATUS_ONLINE = "在线"
 ITEM_NOT_FOUND_MARKERS = ("FAIL_BIZ_ITEM_DEL_NOT_FOUND", "FAIL_BIZ_ITEM_NOT_FOUND")
 
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0",
+USER_AGENT_PRESETS = [
+    {
+        "label": "Chrome 131 · Windows",
+        "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    },
+    {
+        "label": "Chrome 132 · Windows",
+        "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+    },
+    {
+        "label": "Edge 131 · Windows",
+        "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+    },
+    {
+        "label": "Edge 130 · Windows",
+        "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0",
+    },
 ]
+USER_AGENTS = [preset["value"] for preset in USER_AGENT_PRESETS]
+
+
+def user_agent_for_cookie(cookie: str) -> str:
+    """同一 Cookie 始终使用同一个桌面浏览器 UA，避免跨会话 UA 跳变触发风控。"""
+    digest = hashlib.sha256((cookie or "").encode("utf-8")).digest()
+    return USER_AGENTS[digest[0] % len(USER_AGENTS)]
+
+
+def resolve_user_agent(configured: Any, cookie: str) -> str:
+    text = str(configured or "").strip()
+    return text or user_agent_for_cookie(cookie)
+
+
+def user_agent_label(user_agent: str) -> str:
+    for preset in USER_AGENT_PRESETS:
+        if preset["value"] == user_agent:
+            return preset["label"]
+    return "自定义 UA"
 
 HTML_CHALLENGE_MARKERS = (
     "非法访问",
@@ -310,6 +341,7 @@ class XianyuSource(BaseSource):
             "has_cookie": self._has_cookie,
             "requests_in_session": self._requests_in_session,
             "session_started_at": self._session_started_at,
+            "user_agent": self._ua,
             "last_block": self._last_block,
         }
 
@@ -331,15 +363,16 @@ class XianyuSource(BaseSource):
             return
         self._client.cookies.set(name, value, domain=".goofish.com", path="/")
 
-    async def _ensure_client(self, cookie: str, log: Any) -> None:
+    async def _ensure_client(self, cookie: str, log: Any, configured_user_agent: Any = None) -> None:
         sig = hashlib.sha256((cookie or "").encode("utf-8")).hexdigest()[:16]
-        if self._client is not None and sig == self._cookie_sig:
+        desired_ua = resolve_user_agent(configured_user_agent, cookie)
+        if self._client is not None and sig == self._cookie_sig and self._ua == desired_ua:
             return
         if self._client is not None:
             await self.close()
         self._cookie_sig = sig
         self._has_cookie = bool(cookie.strip())
-        self._ua = self._rng.choice(USER_AGENTS)
+        self._ua = desired_ua
         headers = {
             "User-Agent": self._ua,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -368,7 +401,7 @@ class XianyuSource(BaseSource):
             "info",
             f"建立闲鱼会话 #{self._session_seq}（"
             + (f"已加载 {len(parsed)} 个 Cookie" if parsed else "未配置 Cookie")
-            + "，使用随机桌面浏览器标识）",
+            + f"，浏览器标识：{user_agent_label(self._ua)}）",
         )
 
     async def _before_request(self, ctx: CrawlContext, path: str) -> None:
@@ -388,12 +421,12 @@ class XianyuSource(BaseSource):
             ctx.log("info", f"本会话请求数达到 {limit}，按计划轮换会话并重新预热")
             cookie = ctx.cookie
             await self.close()
-            await self._ensure_client(cookie, ctx.log)
+            await self._ensure_client(cookie, ctx.log, ctx.settings.get("user_agent"))
 
     async def _reopen_session(self, ctx: CrawlContext, reason: str) -> None:
         ctx.log("warn", f"{reason}，关闭旧会话并重新建立")
         await self.close()
-        await self._ensure_client(ctx.cookie, ctx.log)
+        await self._ensure_client(ctx.cookie, ctx.log, ctx.settings.get("user_agent"))
 
     async def _warmup(self, ctx: CrawlContext) -> None:
         if self._warmed or not ctx.settings.get("warmup_enabled", True) or self._client is None:
@@ -658,7 +691,7 @@ class XianyuSource(BaseSource):
 
     async def fetch_item_status(self, item_id: str, ctx: CrawlContext) -> str:
         """查询商品详情页真实状态：online / sold / delisted。"""
-        await self._ensure_client(ctx.cookie, ctx.log)
+        await self._ensure_client(ctx.cookie, ctx.log, ctx.settings.get("user_agent"))
         await self._maybe_rotate(ctx)
         await self._warmup(ctx)
         assert self._client is not None
@@ -707,7 +740,7 @@ class XianyuSource(BaseSource):
             raise SourceError(f"闲鱼商品详情接口返回异常：{(ret_text or '未知错误')[:120]}")
 
     async def fetch_page(self, monitor: dict[str, Any], page: int, ctx: CrawlContext) -> CrawlPage:
-        await self._ensure_client(ctx.cookie, ctx.log)
+        await self._ensure_client(ctx.cookie, ctx.log, ctx.settings.get("user_agent"))
         await self._maybe_rotate(ctx)
         await self._warmup(ctx)
         assert self._client is not None
@@ -776,10 +809,10 @@ class XianyuSource(BaseSource):
 
             raise SourceError(f"闲鱼接口返回异常：{(ret_text or '未知错误')[:120]}")
 
-    async def probe(self, cookie: str = "") -> dict[str, Any]:
+    async def probe(self, cookie: str = "", user_agent: Any = None) -> dict[str, Any]:
         """只探测首页可达性，不调用搜索接口；用于设置页的连接测试。"""
         started = time.perf_counter()
-        ua = self._rng.choice(USER_AGENTS)
+        ua = resolve_user_agent(user_agent, cookie)
         headers = {
             "User-Agent": ua,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",

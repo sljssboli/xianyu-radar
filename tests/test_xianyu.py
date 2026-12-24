@@ -11,12 +11,15 @@ from app.config import AppSettings
 from app.preferences import DEFAULT_CRAWLER_SETTINGS
 from app.sources.base import ChallengeDetected, CrawlContext, SourceError
 from app.sources.xianyu import (
+    USER_AGENTS,
     XianyuSource,
     detect_html_challenge,
     extract_price,
     normalize_xianyu_quick_filters,
     normalize_xianyu_sort,
     parse_cookie_string,
+    resolve_user_agent,
+    user_agent_for_cookie,
 )
 
 
@@ -133,6 +136,33 @@ def test_parse_cookie_string_accepts_header_and_netscape():
     assert parse_cookie_string(netscape) == {"_m_h5_tk": "abc_123"}
     assert parse_cookie_string("") == {}
     assert "\n" not in parse_cookie_string("a=1\nb=2")
+
+
+def test_user_agent_is_stable_for_same_cookie_and_supports_custom():
+    cookie = "t=abc; _m_h5_tk=def_123; cookie2=xyz"
+    ua1 = user_agent_for_cookie(cookie)
+    ua2 = user_agent_for_cookie(cookie)
+    assert ua1 == ua2
+    assert ua1 in USER_AGENTS
+    assert "HeadlessChrome" not in ua1
+    assert resolve_user_agent("Custom-Agent/1.0", cookie) == "Custom-Agent/1.0"
+    assert resolve_user_agent("", cookie) == ua1
+
+
+def test_fetch_page_uses_configured_user_agent():
+    seen_uas: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_uas.append(request.headers.get("user-agent", ""))
+        if request.url.host == "www.goofish.com":
+            return httpx.Response(200, text="<html><title>闲鱼</title></html>")
+        return httpx.Response(200, json=_success_payload())
+
+    source = _make_source(handler)
+    ctx, _logs, _sleeps, _requests = _context(settings={"user_agent": "Custom-Observed-UA/1.0"})
+    page = _run_fetch(source, ctx)
+    assert len(page.items) == 2
+    assert seen_uas == ["Custom-Observed-UA/1.0", "Custom-Observed-UA/1.0"]
 
 
 def test_detect_html_challenge_markers():

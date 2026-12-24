@@ -36,6 +36,7 @@ DEFAULT_CRAWLER_SETTINGS: dict[str, Any] = {
     "block_cooldown_minutes": 45,
     "jitter_pct": 20,
     "max_pages_cap": 3,
+    "user_agent": "",
     "xianyu_cookie": "",
 }
 

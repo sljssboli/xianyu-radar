@@ -36,7 +36,7 @@ from .preferences import (
     save_crawler_settings,
 )
 from .seed import reset_demo_data, seed_demo
-from .sources.xianyu import normalize_xianyu_quick_filters, normalize_xianyu_sort
+from .sources.xianyu import USER_AGENT_PRESETS, normalize_xianyu_quick_filters, normalize_xianyu_sort
 from .timeutil import local_now, to_iso
 
 logger = logging.getLogger("xianyu_radar.api")
@@ -153,6 +153,7 @@ class PauseBody(BaseModel):
 class TestSourceBody(BaseModel):
     source: str = "xianyu"
     cookie: str | None = None
+    user_agent: str | None = Field(default=None, max_length=500)
 
 
 class CookieImportBody(BaseModel):
@@ -224,6 +225,7 @@ class CrawlerSettingsUpdate(BaseModel):
     block_cooldown_minutes: int | None = Field(default=None, ge=5, le=1440)
     jitter_pct: int | None = Field(default=None, ge=0, le=50)
     max_pages_cap: int | None = Field(default=None, ge=1, le=5)
+    user_agent: str | None = Field(default=None, max_length=500)
     xianyu_cookie: str | None = None
     clear_cookie: bool = False
 
@@ -233,6 +235,16 @@ class CrawlerSettingsUpdate(BaseModel):
         if value is not None and not HHMM_RE.match(value.strip()):
             raise ValueError("时间格式需为 HH:MM，例如 07:30")
         return value.strip() if value is not None else None
+
+    @field_validator("user_agent")
+    @classmethod
+    def _check_user_agent(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        if any(ord(ch) < 32 for ch in text):
+            raise ValueError("User-Agent 不能包含换行或控制字符")
+        return text
 
 
 # ------------------------------------------------------------------ helpers
@@ -881,6 +893,7 @@ def create_app(
             },
             "crawler": public_crawler_settings(crawler_settings, cfg),
             "defaults": defaults,
+            "user_agent_presets": USER_AGENT_PRESETS,
             "ai": public_ai_settings(database, cfg),
             "ai_defaults": {k: v for k, v in DEFAULT_AI_SETTINGS.items() if k != "api_key"},
             "sources": [source.describe() for source in request.app.state.engine.sources.values()],
@@ -965,12 +978,17 @@ def create_app(
             raise HTTPException(status_code=422, detail={"code": "validation_error", "message": "；".join(errors)})
 
         cookie_changed = "xianyu_cookie" in patch and patch["xianyu_cookie"] != str(current.get("xianyu_cookie") or "")
+        user_agent_changed = "user_agent" in patch and patch["user_agent"] != str(current.get("user_agent") or "")
         save_crawler_settings(database, patch)
-        if cookie_changed:
+        if cookie_changed or user_agent_changed:
             xianyu = crawler.sources.get("xianyu")
             if xianyu is not None:
                 await xianyu.close()
-            crawler.log("info", "闲鱼 Cookie 已更新并重置会话（保留当前风控冷却）" if patch.get("xianyu_cookie") else "已清除闲鱼 Cookie 并重置会话")
+            if cookie_changed:
+                crawler.log("info", "闲鱼 Cookie 已更新并重置会话（保留当前风控冷却）" if patch.get("xianyu_cookie") else "已清除闲鱼 Cookie 并重置会话")
+            if user_agent_changed:
+                ua_text = str(patch.get("user_agent") or "").strip()
+                crawler.log("info", "User-Agent 已更新并重置闲鱼会话" + ("" if ua_text else "（恢复按 Cookie 自动固定）"))
         if "paused" in patch:
             crawler.log("info", "已暂停自动巡检调度（手动巡检仍可执行）" if patch["paused"] else "已恢复自动巡检调度")
         saved = load_crawler_settings(database)
@@ -1060,7 +1078,10 @@ def create_app(
                 cookie = normalize_cookie_input(cookie)["cookie"]
             except CookieParseError as exc:
                 raise HTTPException(status_code=422, detail={"code": "validation_error", "message": str(exc)})
-        return await crawler.probe_xianyu(cookie)
+        ua = payload.user_agent.strip() if payload.user_agent is not None else None
+        if ua is not None and any(ord(ch) < 32 for ch in ua):
+            raise HTTPException(status_code=422, detail={"code": "validation_error", "message": "User-Agent 不能包含换行或控制字符"})
+        return await crawler.probe_xianyu(cookie, ua)
 
     @app.post("/api/demo/reset")
     async def demo_reset(request: Request) -> dict[str, Any]:

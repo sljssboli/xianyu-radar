@@ -1155,10 +1155,16 @@ class CrawlerEngine:
             self._current = None
 
     # ---------------------------------------------------------------- probe
-    async def probe_xianyu(self, cookie: str | None = None) -> dict[str, Any]:
+    async def probe_xianyu(
+        self,
+        cookie: str | None = None,
+        user_agent: str | None = None,
+    ) -> dict[str, Any]:
+        settings = load_crawler_settings(self.db)
         if cookie is None:
-            settings = load_crawler_settings(self.db)
             cookie = effective_cookie(settings, self.app_settings)
+        if user_agent is None:
+            user_agent = str(settings.get("user_agent") or "")
         source = self.sources.get("xianyu")
         if source is None or not hasattr(source, "probe"):
             return {"ok": False, "stage": "unavailable", "message": "当前未启用闲鱼数据源"}
@@ -1172,4 +1178,4 @@ class CrawlerEngine:
                 "stage": "cooldown",
                 "message": f"平台风控冷却中，还需等待 {_fmt_duration(remaining)}，期间不发起探测请求",
             }
-        return await source.probe(cookie)
+        return await source.probe(cookie, user_agent)

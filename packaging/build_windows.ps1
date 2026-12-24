@@ -14,7 +14,7 @@
 param(
     [switch]$SkipTests,
     [switch]$Zip,
-    [string]$Version = "1.0.11"
+    [string]$Version = "1.0.12"
 )
 
 $ErrorActionPreference = "Stop"

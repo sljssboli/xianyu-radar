@@ -15,7 +15,7 @@
 
 | 策略 | 实现位置 | 说明 |
 | --- | --- | --- |
-| 随机桌面浏览器标识 | `app/sources/xianyu.py` `USER_AGENTS` | 每个新会话从未被标记为自动化的桌面 Chrome / Edge UA 中随机选择；不使用 `HeadlessChrome` 等明显标识 |
+| 稳定桌面浏览器标识 | `app/sources/xianyu.py` `USER_AGENT_PRESETS` / `resolve_user_agent` | 可在设置页选择桌面 Chrome / Edge 预设或填写自定义 UA；留空时按 Cookie 指纹确定性选择。同一 Cookie 在会话轮换、重组、重启后保持同一个 UA，避免 UA 跳变成为风控信号；不使用 `HeadlessChrome` 等明显标识 |
 | 会话预热 | `XianyuSource._warmup` | 新会话第一次巡检先以文档导航方式访问 `https://www.goofish.com/` 首页，随机停顿后再调用搜索接口 |
 | 请求头完整 | `_ensure_client` / `_mtop_call` / `_mtop_detail_call` | 按请求类型分别设置 `Accept`、`Accept-Language`、`Referer`（搜索页或对应商品详情页）、`Origin`、`Sec-Fetch-Dest/Mode/Site/User`、`Cache-Control` 等；商品详情用于核实成交与下架状态 |
 | 会话复用 | `_ensure_client` | 同一 Cookie 指纹下复用同一个 `httpx.AsyncClient`（Cookie、连接、`_m_h5_tk` 令牌），不每次新建连接；仅在搜索请求出现传输层连接失败时关闭旧会话并重建（见 2.4） |
