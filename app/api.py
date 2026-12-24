@@ -28,6 +28,7 @@ from .preferences import (
     DEFAULT_CRAWLER_SETTINGS,
     ai_config_ready,
     effective_ai_config,
+    effective_cookie,
     load_ai_settings,
     load_crawler_settings,
     public_ai_settings,
@@ -36,7 +37,14 @@ from .preferences import (
     save_crawler_settings,
 )
 from .seed import reset_demo_data, seed_demo
-from .sources.xianyu import USER_AGENT_PRESETS, normalize_xianyu_quick_filters, normalize_xianyu_sort
+from .sources.xianyu import (
+    USER_AGENT_PRESETS,
+    normalize_xianyu_quick_filters,
+    normalize_xianyu_sort,
+    resolve_user_agent,
+    user_agent_for_cookie,
+    user_agent_label,
+)
 from .timeutil import local_now, to_iso
 
 logger = logging.getLogger("xianyu_radar.api")
@@ -882,6 +890,9 @@ def create_app(
         cfg: AppSettings = request.app.state.settings
         crawler_settings = load_crawler_settings(database)
         defaults = {k: v for k, v in DEFAULT_CRAWLER_SETTINGS.items() if k != "xianyu_cookie"}
+        cookie = effective_cookie(crawler_settings, cfg)
+        auto_user_agent = user_agent_for_cookie(cookie)
+        effective_user_agent = resolve_user_agent(crawler_settings.get("user_agent"), cookie)
         return {
             "app": {
                 "name": APP_NAME,
@@ -894,6 +905,12 @@ def create_app(
             "crawler": public_crawler_settings(crawler_settings, cfg),
             "defaults": defaults,
             "user_agent_presets": USER_AGENT_PRESETS,
+            "auto_user_agent": {"label": user_agent_label(auto_user_agent), "value": auto_user_agent},
+            "effective_user_agent": {
+                "label": user_agent_label(effective_user_agent),
+                "value": effective_user_agent,
+                "source": "custom" if str(crawler_settings.get("user_agent") or "").strip() else "auto",
+            },
             "ai": public_ai_settings(database, cfg),
             "ai_defaults": {k: v for k, v in DEFAULT_AI_SETTINGS.items() if k != "api_key"},
             "sources": [source.describe() for source in request.app.state.engine.sources.values()],

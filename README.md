@@ -72,11 +72,11 @@
 docker compose up -d --build
 
 # 或者手动构建、运行
-docker build -t xianyu-radar:1.0.12 .
+docker build -t xianyu-radar:1.0.13 .
 docker run -d --name xianyu-radar -p 8000:8000 \
   -v xianyu-radar-data:/data \
   -e TZ=Asia/Shanghai \
-  xianyu-radar:1.0.12
+  xianyu-radar:1.0.13
 ```
 
 - 访问 `http://<宿主机IP>:8000`，容器内数据目录为 `/data`（已声明 `VOLUME`，Compose 使用命名卷 `xianyu-radar-data` 持久化）。
@@ -202,7 +202,7 @@ Windows 下也可以直接双击 `start.bat`。需要 Python 3.11 及以上（�
 - **巡检调度状态**：调度循环、活跃时段、当前任务、风控冷却、今日请求预算、下次计划、闲鱼会话状态、最近一次巡检；可「触发调度检查」，冷却中可点「解除冷却」清除本地冷却计时。
 - **闲鱼数据源与 Cookie**：合规边界提示、Cookie 状态（来源与长度，不回显明文）、保存/清除/探测。
 - **AI 模型（规则助手）**：配置 OpenAI 兼容接口的服务商预设 / Base URL / 模型名称 / API Key（不回显，支持环境变量）/ 超时 / 每次审查发送的挂牌数量上限；可「测试连接」验证后再启用。仅手动触发时调用，不会在巡检中自动请求。
-- **拟人化巡检参数**：包含 User-Agent 选项（自动按 Cookie 固定 / Chrome 131·132 / Edge 130·131 预设 / 自定义），以及间隔、翻页停顿、长休息、会话轮换、预算等，见下表。
+- **拟人化巡检参数**：包含 User-Agent 选项（自动按 Cookie 固定 / Chrome 131·132 / Edge 130·131 预设 / 自定义），设置页会实时显示当前将使用的 UA 名称与完整字符串；以及间隔、翻页停顿、长休息、会话轮换、预算等，见下表。
 - **系统与数据**：版本、运行方式（Windows 分发版 / 源码或 Docker）、监听地址、平台、Python、时区、数据目录，以及「重置为演示数据」（清空全部数据并重建默认演示数据）。
 
 ---
@@ -376,10 +376,10 @@ python run.py --no-scheduler # 开发运行（--no-scheduler 可关闭后台定�
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1 -Zip
-# 产物：dist\XianyuRadar.exe 与 dist\XianyuRadar-Windows-x64-v1.0.12.zip
+# 产物：dist\XianyuRadar.exe 与 dist\XianyuRadar-Windows-x64-v1.0.13.zip
 ```
 
-前端无需构建工具：修改 `static/` 后刷新浏览器即可；静态资源链接带 `?v=1.0.12` 版本参数用于升级时绕过浏览器缓存。
+前端无需构建工具：修改 `static/` 后刷新浏览器即可；静态资源链接带 `?v=1.0.13` 版本参数用于升级时绕过浏览器缓存。
 
 ---
 

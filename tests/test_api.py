@@ -463,7 +463,7 @@ def test_settings_and_cookie_management(client):
     r = client.get("/api/settings")
     assert r.status_code == 200
     data = r.json()
-    assert data["app"]["version"] == "1.0.12"
+    assert data["app"]["version"] == "1.0.13"
     assert "xianyu_cookie" not in data["crawler"]
     assert data["crawler"]["cookie_set"] is False
     assert data["crawler"]["cookie_source"] == "none"
@@ -472,6 +472,8 @@ def test_settings_and_cookie_management(client):
     assert data["defaults"]["user_agent"] == ""
     assert len(data["user_agent_presets"]) >= 2
     assert all("label" in preset and "value" in preset for preset in data["user_agent_presets"])
+    assert data["effective_user_agent"]["source"] == "auto"
+    assert data["effective_user_agent"]["value"] == data["auto_user_agent"]["value"]
 
     custom_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CustomTest/1.0"
     cookie_value = "t=secret-cookie-value; _m_h5_tk=abc123_999"
@@ -493,8 +495,14 @@ def test_settings_and_cookie_management(client):
     assert body["crawler"]["min_delay_seconds"] == 4
     assert body["crawler"]["jitter_pct"] == 15
     assert body["crawler"]["user_agent"] == custom_ua
+    effective = client.get("/api/settings").json()["effective_user_agent"]
+    assert effective["source"] == "custom"
+    assert effective["value"] == custom_ua
+    assert effective["label"] == "自定义 UA"
     assert client.put("/api/settings/crawler", json={"user_agent": "bad\nua"}).status_code == 422
     assert client.put("/api/settings/crawler", json={"user_agent": ""}).json()["crawler"]["user_agent"] == ""
+    effective = client.get("/api/settings").json()["effective_user_agent"]
+    assert effective["source"] == "auto"
     assert "secret-cookie-value" not in r.text
     status = client.get("/api/crawler/status").json()
     assert status["source_session"]["cookie_configured"] is True

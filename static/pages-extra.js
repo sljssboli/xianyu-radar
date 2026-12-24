@@ -581,7 +581,8 @@
             '</select>' +
             '<input class="input" id="set-user-agent" maxlength="500" spellcheck="false" autocomplete="off" placeholder="留空自动；或粘贴完整 User-Agent" value="' + esc(uaValue) + '" style="flex:1 1 320px;min-width:220px">' +
           '</div>' +
-          '<span class="hint">留空时同一 Cookie 固定使用同一个桌面浏览器 UA，不随会话轮换、退避重试或服务重启而跳变；选择预设或填写自定义 UA 后固定使用该值。保存后立即重置闲鱼会话。</span></div>' +
+          '<span class="hint">留空时同一 Cookie 固定使用同一个桌面浏览器 UA，不随会话轮换、退避重试或服务重启而跳变；选择预设或填写自定义 UA 后固定使用该值。保存后立即重置闲鱼会话。</span>' +
+          '<div id="set-user-agent-preview" class="card-sub" style="margin-top:6px;line-height:1.7"></div></div>' +
         '<div class="field full"><label class="switch"><input type="checkbox" id="set-warmup"' + (c.warmup_enabled ? ' checked' : '') + '><span class="switch-track"></span><span>请求搜索接口前先浏览闲鱼首页（会话预热）</span></label>' +
           '<span class="hint">直接调用搜索接口更容易被判定为机器行为；开启后新会话会先访问首页并短暂停顿，再发起搜索请求。</span></div>' +
         '<div class="field full"><div class="notice bad" id="crawler-form-error" style="display:none"></div></div>' +
@@ -602,6 +603,7 @@
     var c = settings.crawler || {};
     var defaults = settings.defaults || {};
     var uaPresets = settings.user_agent_presets || [];
+    var autoUa = settings.auto_user_agent || {};
     var appInfo = settings.app || {};
     var ai = settings.ai || {};
     var AI_PROVIDER_PRESETS = {
@@ -750,23 +752,46 @@
     function bindUserAgentPicker(root) {
       var select = root.querySelector('#set-user-agent-preset');
       var input = root.querySelector('#set-user-agent');
+      var preview = root.querySelector('#set-user-agent-preview');
       if (!select || !input) return;
+      function renderPreview() {
+        if (!preview) return;
+        var val = input.value.trim();
+        var label = '自定义 UA';
+        var source = '自定义';
+        if (!val) {
+          val = autoUa.value || '';
+          label = autoUa.label || '自动';
+          source = '自动 · 按 Cookie 固定';
+        } else {
+          uaPresets.some(function (preset) {
+            if (preset.value === val) { label = preset.label; return true; }
+            return false;
+          });
+        }
+        preview.innerHTML = '当前将使用：<strong>' + esc(label) + '</strong>（' + source + '）' +
+          '<div style="word-break:break-all;font-size:12px"><code>' + esc(val || '—') + '</code></div>';
+      }
       select.addEventListener('change', function () {
         if (select.value === '__custom') {
           input.focus();
+          renderPreview();
           return;
         }
         input.value = select.value;
+        renderPreview();
       });
       input.addEventListener('input', function () {
         var val = input.value.trim();
         if (!val) {
           select.value = '';
-          return;
+        } else {
+          var matched = uaPresets.some(function (preset) { return preset.value === val; });
+          select.value = matched ? val : '__custom';
         }
-        var matched = uaPresets.some(function (preset) { return preset.value === val; });
-        select.value = matched ? val : '__custom';
+        renderPreview();
       });
+      renderPreview();
     }
 
     bindUserAgentPicker(ctx.root);
