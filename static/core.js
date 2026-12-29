@@ -158,6 +158,13 @@
     return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' 全天';
   }
 
+  // 闲鱼旧商品链接（超过 1 天）更容易触发平台风控，界面不再提供可点击入口
+  Radar.isStaleItemLink = function (ts) {
+    if (!ts) return false;
+    var t = new Date(ts).getTime();
+    return !isNaN(t) && (Date.now() - t) > 24 * 3600 * 1000;
+  };
+
   Radar.esc = esc;
   Radar.icon = icon;
   Radar.isNum = isNum;
@@ -404,6 +411,10 @@
         var progress = cur.total ? '（' + (cur.checked || 0) + '/' + cur.total + '）' : '';
         text = '核实中：' + (cur.monitor_name || '…') + progress;
         sideText = '正在核实「' + (cur.monitor_name || '…') + '」的待定记录' + progress + '，核实结束前巡检会等待。';
+      } else if (cur.task === 'verify') {
+        var verifyProgress = cur.total ? '（' + (cur.checked || 0) + '/' + cur.total + '）' : '';
+        text = '低频核实中' + verifyProgress;
+        sideText = '正在后台低频核实搜索中消失的挂牌详情状态' + verifyProgress + '，核实结束前巡检会等待。';
       } else {
         text = '巡检中：' + (cur.monitor_name || '…');
         sideText = '正在巡检「' + (cur.monitor_name || '…') + '」，其他任务会等待本次结束。';

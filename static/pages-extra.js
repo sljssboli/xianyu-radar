@@ -15,10 +15,11 @@
     var isActive = item.status === 'active';
     var isDemo = item.monitor_source === 'demo';
     var price = isActive ? item.price : (item.ended_price !== null && item.ended_price !== undefined ? item.ended_price : item.price);
-    var canLink = !isDemo && !!item.item_url;
+    var staleLink = Radar.isStaleItemLink(item.last_seen_at) || (!isActive && Radar.isStaleItemLink(item.ended_at));
+    var canLink = !isDemo && !!item.item_url && !staleLink;
     var titleHtml = canLink
       ? '<a href="' + esc(item.item_url) + '" target="_blank" rel="noopener noreferrer" style="color:inherit">' + esc(item.title) + '</a>'
-      : esc(item.title);
+      : '<span' + (staleLink ? ' title="该链接已超过 1 天，打开闲鱼旧商品页容易触发风控，已隐藏链接"' : '') + '>' + esc(item.title) + '</span>';
     var statusBadge = isActive
       ? (isDemo ? '<span class="badge demo">' + icon('database', 'xs') + '模拟挂牌</span>' : '<span class="badge good">' + icon('tag', 'xs') + '在售中</span>')
       : (isDemo
@@ -505,9 +506,18 @@
       ['当前任务', status.running && status.current
         ? (status.current.task === 'recheck'
           ? '正在核实待定记录「' + esc(status.current.monitor_name) + '」（' + fmtInt(status.current.checked || 0) + '/' + fmtInt(status.current.total || 0) + '）'
-          : '正在巡检「' + esc(status.current.monitor_name) + '」（#' + esc(status.current.run_id) + '）')
+          : (status.current.task === 'verify'
+            ? '正在低频核实商品详情状态（' + fmtInt(status.current.checked || 0) + '/' + fmtInt(status.current.total || 0) + '）'
+            : '正在巡检「' + esc(status.current.monitor_name) + '」（#' + esc(status.current.run_id) + '）'))
         : '空闲'],
       ['风控冷却', cooldownText],
+      ['详情核实', (function () {
+        var dv = status.detail_verify || {};
+        return '队列 ' + fmtInt(dv.queue || 0) + ' 条'
+          + (dv.paused_until ? ' · 暂停至 ' + fmtTime(dv.paused_until) : '')
+          + ' · 每 ' + fmtInt(dv.interval_minutes || 60) + ' 分钟最多 ' + fmtInt(dv.batch_size || 2) + ' 条'
+          + ' · ' + (dv.max_age_hours ? '仅核实 ' + fmtInt(dv.max_age_hours) + ' 小时内出现过的挂牌' : '不限制挂牌间隔');
+      })()],
       ['今日请求预算', fmtInt(b.used) + ' / ' + (b.limit ? fmtInt(b.limit) : '不限') + (b.limit ? '（剩余 ' + fmtInt(b.remaining) + ' 次，仅统计闲鱼请求）' : '')],
       ['下次计划巡检', status.next_crawl_at ? fmtTime(status.next_crawl_at) + '（' + timeAgo(status.next_crawl_at) + '）' : '暂无（没有启用的监控项）'],
       ['服务器时间', fmtTime(status.server_time) + ' · 每 6 秒自动刷新'],
@@ -538,7 +548,7 @@
         long_break_every: '长休息触发次数', long_break_minutes: '长休息时长',
         session_rotate_after: '会话轮换阈值', block_cooldown_minutes: '触发风控后冷却',
         jitter_pct: '间隔抖动比例', daily_request_limit: '每日请求预算',
-        max_pages_cap: '最多翻页上限'
+        max_pages_cap: '最多翻页上限', detail_verify_max_age_hours: '详情核实最大间隔'
       }[key] || key;
     }
     var uaValue = String(c.user_agent || '').trim();
@@ -570,6 +580,7 @@
         num('set-cooldown', 'block_cooldown_minutes', '分钟', '1', 5, 1440, '遇到登录/滑块/RGV587 等校验后停止访问闲鱼的冷却时长，期间不会重试。') +
         num('set-budget', 'daily_request_limit', '次/日', '1', 0, 5000, '每日闲鱼请求总预算（含首页预热与搜索请求）；0 表示不限。建议 50~300。') +
         num('set-pages-cap', 'max_pages_cap', '页', '1', 1, 5, '单个监控项最多抓取页数的硬上限，每个监控项自身也可单独设置（1~3 页）。') +
+        num('set-detail-max-age', 'detail_verify_max_age_hours', '小时', '1', 0, 720, '仅对最后一次出现在搜索结果中不超过该小时数的挂牌做自动详情核实；更早的旧链接不再核查，越旧的商品详情越容易触发风控（0 表示不限制，建议 24）。') +
         '<div class="field"><label for="set-start">活跃时段开始</label><input class="input" id="set-start" type="time" value="' + esc(c.active_start || '07:30') + '"><span class="hint">夜间休眠期间调度器不会发起巡检。</span></div>' +
         '<div class="field"><label for="set-end">活跃时段结束</label><input class="input" id="set-end" type="time" value="' + esc(c.active_end || '23:30') + '"><span class="hint">支持跨午夜时段，例如 22:00 ~ 06:00。</span></div>' +
         '<div class="field full"><label for="set-user-agent-preset">User-Agent（浏览器标识）</label>' +
@@ -1136,6 +1147,7 @@
         jitter_pct: num('jitter_pct'),
         daily_request_limit: num('daily_request_limit'),
         max_pages_cap: num('max_pages_cap'),
+        detail_verify_max_age_hours: num('detail_verify_max_age_hours'),
         active_start: root.querySelector('#set-start').value,
         active_end: root.querySelector('#set-end').value,
         user_agent: (root.querySelector('#set-user-agent') && root.querySelector('#set-user-agent').value || '').trim()
@@ -1148,7 +1160,8 @@
         page_delay_min_seconds: [0.5, 300], page_delay_max_seconds: [0.5, 600],
         long_break_every: [0, 200], long_break_minutes: [0, 240],
         session_rotate_after: [0, 1000], block_cooldown_minutes: [5, 1440],
-        jitter_pct: [0, 50], daily_request_limit: [0, 5000], max_pages_cap: [1, 5]
+        jitter_pct: [0, 50], daily_request_limit: [0, 5000], max_pages_cap: [1, 5],
+        detail_verify_max_age_hours: [0, 720]
       };
       Object.keys(ranges).forEach(function (key) {
         var v = payload[key];

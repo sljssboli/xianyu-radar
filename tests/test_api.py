@@ -629,6 +629,23 @@ def test_import_cookie_from_extension_and_curl(client):
     # 再次导入相同内容 -> changed=false；导入普通 Cookie 头同样可用
     r = client.post("/api/settings/import-cookie", json={"text": secret_cookie})
     assert r.status_code == 200 and r.json()["changed"] is False and r.json()["parsed_from"] == "header"
+
+    # 浏览器扩展一键导入时携带当前浏览器 User-Agent，自动固定为闲鱼会话 UA
+    browser_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
+    )
+    r = client.post(
+        "/api/settings/import-cookie",
+        json={"text": secret_cookie, "source": "extension", "user_agent": browser_ua},
+    )
+    assert r.status_code == 200
+    assert r.json()["crawler"]["user_agent"] == browser_ua
+    bad_ua = client.post(
+        "/api/settings/import-cookie",
+        json={"text": secret_cookie, "source": "extension", "user_agent": "bad\nua"},
+    )
+    assert bad_ua.status_code == 422
     r = client.post("/api/settings/import-cookie", json={"text": "Cookie: a=1; b=2; a=3\n", "source": "extension"})
     assert r.status_code == 200
     assert r.json()["count"] == 2
@@ -686,4 +703,5 @@ def test_browser_extension_zip_download(client):
     assert "goofish.com" in background
     content = archive.read(prefix + "content.js").decode("utf-8")
     assert "window.location.origin + '/api/settings/import-cookie'" in content
+    assert "navigator.userAgent" in content
     assert "https://" not in content  # 只向当前页面同源 (localhost/127.0.0.1) 发送，不硬编码任何外部地址

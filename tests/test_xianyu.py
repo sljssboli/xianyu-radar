@@ -222,6 +222,29 @@ def test_fetch_page_homepage_challenge_stops_before_search():
     assert any("首页" in msg for _lvl, msg in logs)
 
 
+def test_fetch_page_recovers_when_session_closed_during_warmup_pause():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if request.url.host == "www.goofish.com":
+            return httpx.Response(200, text="<html><title>闲鱼</title></html>")
+        return httpx.Response(200, json=_success_payload())
+
+    source = _make_source(handler)
+    ctx, logs, sleeps, _requests = _context(settings={"min_delay_seconds": 1.0, "max_delay_seconds": 1.0})
+
+    async def closing_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        await source.close()
+
+    ctx.sleep = closing_sleep
+    page = _run_fetch(source, ctx)
+    assert len(page.items) == 2
+    assert source.session_info()["session_open"] is True
+    assert any("建立闲鱼会话 #2" in msg for _lvl, msg in logs)
+
+
 def test_fetch_page_success_parses_items_and_logs():
     calls = []
 

@@ -167,6 +167,7 @@ class TestSourceBody(BaseModel):
 class CookieImportBody(BaseModel):
     text: str = Field(min_length=1, max_length=40000)
     source: str = Field(default="import", max_length=40)
+    user_agent: str | None = Field(default=None, max_length=500)
 
 
 class AISettingsUpdate(BaseModel):
@@ -233,6 +234,7 @@ class CrawlerSettingsUpdate(BaseModel):
     block_cooldown_minutes: int | None = Field(default=None, ge=5, le=1440)
     jitter_pct: int | None = Field(default=None, ge=0, le=50)
     max_pages_cap: int | None = Field(default=None, ge=1, le=5)
+    detail_verify_max_age_hours: int | None = Field(default=None, ge=0, le=720)
     user_agent: str | None = Field(default=None, max_length=500)
     xianyu_cookie: str | None = None
     clear_cookie: bool = False
@@ -998,14 +1000,19 @@ def create_app(
         user_agent_changed = "user_agent" in patch and patch["user_agent"] != str(current.get("user_agent") or "")
         save_crawler_settings(database, patch)
         if cookie_changed or user_agent_changed:
-            xianyu = crawler.sources.get("xianyu")
-            if xianyu is not None:
-                await xianyu.close()
+            reset_now = await crawler.reset_source_session("xianyu")
+            suffix = "" if reset_now else "（当前巡检结束后生效）"
             if cookie_changed:
-                crawler.log("info", "闲鱼 Cookie 已更新并重置会话（保留当前风控冷却）" if patch.get("xianyu_cookie") else "已清除闲鱼 Cookie 并重置会话")
+                crawler.log(
+                    "info",
+                    ("闲鱼 Cookie 已更新并重置会话（保留当前风控冷却）" if patch.get("xianyu_cookie") else "已清除闲鱼 Cookie 并重置会话") + suffix,
+                )
             if user_agent_changed:
                 ua_text = str(patch.get("user_agent") or "").strip()
-                crawler.log("info", "User-Agent 已更新并重置闲鱼会话" + ("" if ua_text else "（恢复按 Cookie 自动固定）"))
+                crawler.log(
+                    "info",
+                    "User-Agent 已更新并重置闲鱼会话" + ("" if ua_text else "（恢复按 Cookie 自动固定）") + suffix,
+                )
         if "paused" in patch:
             crawler.log("info", "已暂停自动巡检调度（手动巡检仍可执行）" if patch["paused"] else "已恢复自动巡检调度")
         saved = load_crawler_settings(database)
@@ -1035,16 +1042,26 @@ def create_app(
         crawler = _engine(request)
         current = load_crawler_settings(database)
         changed = info["cookie"] != str(current.get("xianyu_cookie") or "")
-        save_crawler_settings(database, {"xianyu_cookie": info["cookie"]})
-        xianyu = crawler.sources.get("xianyu")
-        if xianyu is not None:
-            await xianyu.close()
+        patch: dict[str, Any] = {"xianyu_cookie": info["cookie"]}
+        ua_text = (payload.user_agent or "").strip()
+        if ua_text and any(ord(ch) < 32 for ch in ua_text):
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "validation_error", "message": "User-Agent 不能包含换行或控制字符"},
+            )
+        ua_changed = bool(ua_text) and ua_text != str(current.get("user_agent") or "")
+        if ua_text:
+            patch["user_agent"] = ua_text
+        save_crawler_settings(database, patch)
+        reset_now = await crawler.reset_source_session("xianyu")
         source_label = (payload.source or "import").strip()[:24]
         crawler.log(
             "info",
             f"已导入闲鱼 Cookie（来源：{source_label}，共 {info['count']} 项，{info['length']} 字符"
             + ("，内容有更新" if changed else "，内容未变化")
-            + "），已重置闲鱼会话（保留当前风控冷却）",
+            + "），已重置闲鱼会话（保留当前风控冷却）"
+            + ("" if reset_now else "（当前巡检结束后生效）")
+            + ("；已按当前浏览器固定 User-Agent" if ua_changed else ""),
         )
         saved = load_crawler_settings(database)
         return {

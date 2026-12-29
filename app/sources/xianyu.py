@@ -409,6 +409,16 @@ class XianyuSource(BaseSource):
         self._requests_in_session += 1
         ctx.log("debug", f"HTTP 请求 #{self._requests_in_session}：{path}")
 
+    async def _active_client(self, ctx: CrawlContext) -> httpx.AsyncClient:
+        """取当前会话客户端；若在请求间隙会话被外部重置，则按当前上下文重新建立。"""
+        client = self._client
+        if client is None:
+            await self._ensure_client(ctx.cookie, ctx.log, ctx.settings.get("user_agent"))
+            client = self._client
+        if client is None:
+            raise SourceError("闲鱼会话不可用，请稍后重试")
+        return client
+
     async def _pause(self, ctx: CrawlContext, seconds: float, reason: str) -> None:
         if seconds <= 0:
             return
@@ -530,9 +540,9 @@ class XianyuSource(BaseSource):
             "Sec-Fetch-Site": "same-site",
         }
         await self._before_request(ctx, f"search page={page}")
-        assert self._client is not None
+        client = await self._active_client(ctx)
         try:
-            return await self._client.get(MTOP_URL, params=params, headers=headers)
+            return await client.get(MTOP_URL, params=params, headers=headers)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             delay = self._rng.uniform(2.0, 4.5)
             ctx.log(
@@ -543,8 +553,9 @@ class XianyuSource(BaseSource):
             await self._reopen_session(ctx, "搜索请求连接失败")
             await self._warmup(ctx)
             await self._before_request(ctx, f"search page={page} retry")
+            retry_client = await self._active_client(ctx)
             try:
-                return await self._client.get(MTOP_URL, params=params, headers=headers)
+                return await retry_client.get(MTOP_URL, params=params, headers=headers)
             except (httpx.TimeoutException, httpx.TransportError) as retry_exc:
                 raise SourceError(f"请求闲鱼失败：{_describe_network_error(retry_exc)}") from retry_exc
 
@@ -683,9 +694,9 @@ class XianyuSource(BaseSource):
             "Sec-Fetch-Site": "same-site",
         }
         await self._before_request(ctx, f"item detail {item_id}")
-        assert self._client is not None
+        client = await self._active_client(ctx)
         try:
-            return await self._client.post(DETAIL_URL, params=params, data={"data": data_str}, headers=headers)
+            return await client.post(DETAIL_URL, params=params, data={"data": data_str}, headers=headers)
         except httpx.HTTPError as exc:
             raise SourceError(f"请求闲鱼商品详情失败：{_describe_network_error(exc)}") from exc
 
@@ -694,7 +705,7 @@ class XianyuSource(BaseSource):
         await self._ensure_client(ctx.cookie, ctx.log, ctx.settings.get("user_agent"))
         await self._maybe_rotate(ctx)
         await self._warmup(ctx)
-        assert self._client is not None
+        await self._active_client(ctx)
         token_tries = 0
         while True:
             token_cookie = self._get_cookie("_m_h5_tk")
@@ -743,7 +754,7 @@ class XianyuSource(BaseSource):
         await self._ensure_client(ctx.cookie, ctx.log, ctx.settings.get("user_agent"))
         await self._maybe_rotate(ctx)
         await self._warmup(ctx)
-        assert self._client is not None
+        await self._active_client(ctx)
         token_tries = 0
         while True:
             token_cookie = self._get_cookie("_m_h5_tk")

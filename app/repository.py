@@ -384,6 +384,42 @@ def apply_verified_listing_status(
     return True
 
 
+def apply_detail_verification(
+    conn: sqlite3.Connection,
+    listing_id: int,
+    status: str,
+    now: datetime,
+) -> bool:
+    """低频详情核实结果落到在售挂牌：sold/delisted 结束挂牌并记一笔成交/下架，online 保持不动。"""
+    if status not in ("sold", "delisted", "online"):
+        return False
+    row = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
+    if row is None:
+        return False
+    if status == "online":
+        return True
+    if row["status"] != "active":
+        return False
+    iso = to_iso(now)
+    price = float(row["price"])
+    conn.execute(
+        "UPDATE listings SET status = ?, ended_at = ?, ended_price = ?, estimated = 0 WHERE id = ?",
+        (status, iso, price, listing_id),
+    )
+    conn.execute(
+        "INSERT INTO transactions(monitor_id, listing_id, title, price, kind, estimated, occurred_at) "
+        "VALUES (?, ?, ?, ?, ?, 0, ?)",
+        (int(row["monitor_id"]), listing_id, row["title"], price, status, iso),
+    )
+    if status == "sold":
+        conn.execute(
+            "UPDATE snapshots SET sold_count = sold_count + 1 "
+            "WHERE id = (SELECT id FROM snapshots WHERE monitor_id = ? ORDER BY captured_at DESC, id DESC LIMIT 1)",
+            (int(row["monitor_id"]),),
+        )
+    return True
+
+
 def toggle_monitor_favorite(
     conn: sqlite3.Connection,
     monitor_id: int,
@@ -796,7 +832,7 @@ def list_end_candidates(
     if not complete and price_window is None:
         return []
     rows = conn.execute(
-        "SELECT id, platform_item_id, title, price FROM listings WHERE monitor_id = ? AND status = 'active'",
+        "SELECT id, platform_item_id, title, price, last_seen_at FROM listings WHERE monitor_id = ? AND status = 'active'",
         (monitor_id,),
     ).fetchall()
     candidates: list[dict[str, Any]] = []

@@ -38,7 +38,7 @@
       const response = await fetch(window.location.origin + '/api/settings/import-cookie', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: collected.cookie, source: 'extension' })
+        body: JSON.stringify({ text: collected.cookie, source: 'extension', user_agent: navigator.userAgent })
       });
       let body = null;
       try { body = await response.json(); } catch (_) { body = null; }

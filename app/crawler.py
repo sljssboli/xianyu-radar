@@ -41,6 +41,22 @@ LEVEL_MAP = {
     "error": logging.ERROR,
 }
 
+# 低频详情核实：与搜索巡检解耦，后台分批、拉长间隔地核实消失挂牌
+DETAIL_VERIFY_INTERVAL_MINUTES = 60
+DETAIL_VERIFY_AFTER_CRAWL_MINUTES = 10
+DETAIL_VERIFY_BATCH_SIZE = 2
+DETAIL_VERIFY_SPACING_MIN_SECONDS = 15.0
+DETAIL_VERIFY_SPACING_MAX_SECONDS = 30.0
+DETAIL_VERIFY_PAUSE_HOURS = 6
+DETAIL_ITEM_BACKOFF_HOURS = 24
+DETAIL_ITEM_RECHECK_HOURS = 24
+DETAIL_VERIFY_MAX_MISSING_HOURS = 24
+DETAIL_PAUSE_KEY = "detail_verify_pause_until"
+DETAIL_ITEM_BACKOFF_KEY = "detail_item_backoff"
+DETAIL_ITEM_VERIFIED_KEY = "detail_item_verified_at"
+DETAIL_VERIFY_QUEUE_KEY = "detail_verify_queue"
+DETAIL_VERIFY_LAST_AT_KEY = "detail_verify_last_at"
+
 
 class CrawlerError(Exception):
     status_code = 400
@@ -229,6 +245,7 @@ class CrawlerEngine:
         self._current: dict[str, Any] | None = None
         self._tick = 0
         self._next_allowed_at: datetime | None = None
+        self._pending_source_resets: set[str] = set()
 
     # ------------------------------------------------------------------ basics
     def now(self) -> datetime:
@@ -306,7 +323,7 @@ class CrawlerEngine:
         with self.db.session() as conn:
             due = repository.get_due_monitors(conn, to_iso(now))
         if not due:
-            return None
+            return await self._maybe_run_detail_verify(settings, now)
 
         budget_remaining = self._budget_remaining(now, settings)
         candidate: dict[str, Any] | None = None
@@ -351,6 +368,7 @@ class CrawlerEngine:
                 remaining = 0
         limit = self._budget_limit(settings)
         used = self._budget_used(now)
+        detail_paused = self._detail_verify_paused_until(now)
         with self.db.session() as conn:
             next_row = conn.execute("SELECT MIN(next_crawl_at) AS t FROM monitors WHERE enabled = 1").fetchone()
             last_runs = repository.get_runs(conn, 1)
@@ -378,6 +396,13 @@ class CrawlerEngine:
             "in_active_hours": in_active_hours(now, str(settings.get("active_start")), str(settings.get("active_end"))),
             "last_run": last_runs[0] if last_runs else None,
             "source_session": session_info,
+            "detail_verify": {
+                "queue": len(self._detail_verify_queue()),
+                "paused_until": to_iso(detail_paused) if detail_paused else None,
+                "max_age_hours": self._detail_max_age_hours(settings),
+                "interval_minutes": DETAIL_VERIFY_INTERVAL_MINUTES,
+                "batch_size": DETAIL_VERIFY_BATCH_SIZE,
+            },
             "server_time": to_iso(now),
         }
 
@@ -391,12 +416,37 @@ class CrawlerEngine:
         except Exception:
             return None
 
+    async def reset_source_session(self, source_name: str = "xianyu") -> bool:
+        """重置数据源会话；巡检/核实进行中时延迟到任务结束后关闭，避免打断正在进行的请求。"""
+        source = self.sources.get(source_name)
+        if source is None:
+            return False
+        if self._run_lock.locked():
+            self._pending_source_resets.add(source_name)
+            return False
+        await source.close()
+        return True
+
+    async def _apply_pending_source_resets(self) -> None:
+        if not self._pending_source_resets:
+            return
+        names = list(self._pending_source_resets)
+        self._pending_source_resets.clear()
+        for name in names:
+            source = self.sources.get(name)
+            if source is None:
+                continue
+            try:
+                await source.close()
+            except Exception:
+                logger.exception("failed to reset source session %s", name)
+
     async def clear_cooldown(self, *, reason: str = "已手动解除风控冷却") -> dict[str, Any]:
         until = self._cooldown_until()
         self.db.set_runtime_state("cooldown_until", None)
         for source in self.sources.values():
             if source.requires_network:
-                await source.close()
+                await self.reset_source_session(source.name)
         if until is not None:
             self.log("warn", f"{reason}：已关闭旧会话，下次巡检会重新预热并访问闲鱼")
         return self.status()
@@ -410,6 +460,134 @@ class CrawlerEngine:
         if xianyu is not None:
             await xianyu.close()
         self._log(None, None, "info", "风控冷却结束：已关闭旧会话，恢复后首次访问会重新预热")
+
+    def _detail_verify_paused_until(self, now: datetime) -> datetime | None:
+        raw = self.db.get_runtime_state(DETAIL_PAUSE_KEY)
+        if not raw:
+            return None
+        try:
+            until = parse_dt(str(raw))
+        except Exception:
+            return None
+        return until if until > now else None
+
+    def _detail_verify_last_at(self) -> datetime | None:
+        raw = self.db.get_runtime_state(DETAIL_VERIFY_LAST_AT_KEY)
+        if not raw:
+            return None
+        try:
+            return parse_dt(str(raw))
+        except Exception:
+            return None
+
+    def _detail_verify_queue(self) -> list[dict[str, Any]]:
+        raw = self.db.get_runtime_state(DETAIL_VERIFY_QUEUE_KEY, [])
+        if not isinstance(raw, list):
+            return []
+        return [item for item in raw if isinstance(item, dict) and item.get("item_id")]
+
+    def _save_detail_verify_queue(self, entries: list[dict[str, Any]]) -> None:
+        self.db.set_runtime_state(DETAIL_VERIFY_QUEUE_KEY, entries[:500])
+
+    @staticmethod
+    def _detail_max_age_hours(settings: dict[str, Any]) -> float:
+        raw = settings.get("detail_verify_max_age_hours", DETAIL_VERIFY_MAX_MISSING_HOURS)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = float(DETAIL_VERIFY_MAX_MISSING_HOURS)
+        return max(0.0, value)
+
+    def _detail_recently_verified(self, now: datetime) -> dict[str, datetime]:
+        raw = self.db.get_runtime_state(DETAIL_ITEM_VERIFIED_KEY, {})
+        result: dict[str, datetime] = {}
+        if isinstance(raw, dict):
+            for item_id, at_text in raw.items():
+                try:
+                    at = parse_dt(str(at_text))
+                except Exception:
+                    continue
+                if at + timedelta(hours=DETAIL_ITEM_RECHECK_HOURS) > now:
+                    result[str(item_id)] = at
+        return result
+
+    def _record_detail_verified(self, item_id: str, now: datetime) -> None:
+        recent = self._detail_recently_verified(now)
+        recent[item_id] = now
+        self.db.set_runtime_state(
+            DETAIL_ITEM_VERIFIED_KEY,
+            {key: to_iso(value) for key, value in recent.items()},
+        )
+
+    def _enqueue_detail_candidates(
+        self,
+        monitor_id: int,
+        candidates: list[dict[str, Any]],
+        seen_ids: set[str],
+        now: datetime,
+        max_age_hours: float,
+    ) -> int:
+        backoff = self._detail_item_backoff(now)
+        recent_verified = self._detail_recently_verified(now)
+        cutoff = now - timedelta(hours=max_age_hours) if max_age_hours > 0 else None
+        queue = [
+            entry
+            for entry in self._detail_verify_queue()
+            if str(entry.get("item_id")) not in seen_ids and str(entry.get("item_id")) not in backoff
+        ]
+        known = {str(entry.get("item_id")) for entry in queue}
+        added = 0
+        for candidate in candidates:
+            item_id = str(candidate["platform_item_id"])
+            if item_id in seen_ids or item_id in known or item_id in backoff or item_id in recent_verified:
+                continue
+            last_seen_raw = candidate.get("last_seen_at")
+            if cutoff is not None and last_seen_raw:
+                try:
+                    if parse_dt(str(last_seen_raw)) < cutoff:
+                        # 超过阈值（默认 1 天）的旧链接不自动查详情：越旧的商品详情越容易触发平台风控
+                        continue
+                except Exception:
+                    pass
+            queue.append({"monitor_id": int(monitor_id), "item_id": item_id, "queued_at": to_iso(now)})
+            known.add(item_id)
+            added += 1
+        self._save_detail_verify_queue(queue)
+        return added
+
+    def _requeue_detail_entries(self, entries: list[dict[str, Any]]) -> None:
+        if not entries:
+            return
+        queue = self._detail_verify_queue()
+        known = {str(entry.get("item_id")) for entry in queue}
+        for entry in entries:
+            item_id = str(entry.get("item_id") or "")
+            if item_id and item_id not in known:
+                queue.append(entry)
+                known.add(item_id)
+        self._save_detail_verify_queue(queue)
+
+    def _detail_item_backoff(self, now: datetime) -> dict[str, datetime]:
+        raw = self.db.get_runtime_state(DETAIL_ITEM_BACKOFF_KEY, {})
+        result: dict[str, datetime] = {}
+        if isinstance(raw, dict):
+            for item_id, until_text in raw.items():
+                try:
+                    until = parse_dt(str(until_text))
+                except Exception:
+                    continue
+                if until > now:
+                    result[str(item_id)] = until
+        return result
+
+    def _record_detail_challenge(self, item_id: str, now: datetime) -> None:
+        backoff = self._detail_item_backoff(now)
+        backoff[item_id] = now + timedelta(hours=DETAIL_ITEM_BACKOFF_HOURS)
+        self.db.set_runtime_state(
+            DETAIL_ITEM_BACKOFF_KEY,
+            {key: to_iso(value) for key, value in backoff.items()},
+        )
+        self.db.set_runtime_state(DETAIL_PAUSE_KEY, to_iso(now + timedelta(hours=DETAIL_VERIFY_PAUSE_HOURS)))
 
     def _budget_limit(self, settings: dict[str, Any]) -> int:
         try:
@@ -790,6 +968,7 @@ class CrawlerEngine:
 
             detail_checked = 0
             detail_statuses: dict[str, str] | None = None
+            detail_queued = 0
             if (
                 error_kind is None
                 and items_list
@@ -807,42 +986,19 @@ class CrawlerEngine:
                         price_window=price_window,
                     )
                 if candidates:
-                    ctx.log(
-                        "info",
-                        f"搜索中消失的 {len(candidates)} 条挂牌，将逐条核实商品详情状态（区分成交与已下架）",
+                    detail_queued = self._enqueue_detail_candidates(
+                        monitor_id,
+                        candidates,
+                        seen_ids,
+                        finished_at,
+                        self._detail_max_age_hours(settings),
                     )
-                for index, candidate in enumerate(candidates):
-                    item_id = str(candidate["platform_item_id"])
-                    if index > 0:
-                        await self._sleep(self._detail_delay_seconds(settings))
-                    detail_checked += 1
-                    try:
-                        status = await source.fetch_item_status(item_id, ctx)  # type: ignore[attr-defined]
-                    except ChallengeDetected as exc:
-                        error_kind = "challenge"
-                        failure_message = f"核实商品 {item_id} 状态时触发平台安全校验：{exc.reason}"
-                        break
-                    except BudgetExceeded as exc:
-                        error_kind = "budget"
-                        failure_message = f"核实商品 {item_id} 状态时{exc}"
-                        break
-                    except SourceError as exc:
-                        ctx.log("warn", f"核实商品 {item_id} 详情状态失败：{exc}；保持原状态，不判定成交或下架")
-                        continue
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        logger.exception("unexpected detail status error")
+                    if detail_queued:
                         ctx.log(
-                            "warn",
-                            f"核实商品 {item_id} 详情状态出现异常：{type(exc).__name__}: {exc}；保持原状态",
+                            "info",
+                            f"搜索中消失的 {len(candidates)} 条挂牌中新增 {detail_queued} 条进入低频详情核实队列"
+                            f"（每 {DETAIL_VERIFY_INTERVAL_MINUTES} 分钟最多核实 {DETAIL_VERIFY_BATCH_SIZE} 条，本轮不请求详情接口）",
                         )
-                        continue
-                    if status in ("sold", "delisted"):
-                        detail_statuses[item_id] = status
-                        ctx.log("info", f"商品 {item_id} 状态核实为：{'成交' if status == 'sold' else '已下架'}")
-                    elif status == "online":
-                        ctx.log("info", f"商品 {item_id} 详情仍为在线，保留在售状态")
 
             if error_kind is None:
                 run_status = "success"
@@ -939,6 +1095,7 @@ class CrawlerEngine:
                 "filtered_out": filtered_out,
                 "pruned_filtered": pruned_filtered,
                 "detail_checked": detail_checked,
+                "detail_queued": detail_queued,
             }
             if detail_statuses is not None:
                 details["detail_resolved"] = {
@@ -997,6 +1154,196 @@ class CrawlerEngine:
             return run
         finally:
             self._current = None
+            await self._apply_pending_source_resets()
+
+    async def _maybe_run_detail_verify(
+        self,
+        settings: dict[str, Any],
+        now: datetime,
+    ) -> dict[str, Any] | None:
+        if self._run_lock.locked() or not self._detail_verify_queue():
+            return None
+        if self._detail_verify_paused_until(now) is not None:
+            return None
+        cooldown = self._cooldown_until()
+        if cooldown is not None and cooldown > now:
+            return None
+        last = self._detail_verify_last_at()
+        if last is not None and last + timedelta(minutes=DETAIL_VERIFY_INTERVAL_MINUTES) > now:
+            return None
+        with self.db.session() as conn:
+            recent_runs = repository.get_runs(conn, 5)
+        for recent in recent_runs:
+            if recent.get("status") == "skipped":
+                continue
+            finished_raw = recent.get("finished_at") or recent.get("started_at")
+            if finished_raw:
+                try:
+                    if parse_dt(str(finished_raw)) + timedelta(minutes=DETAIL_VERIFY_AFTER_CRAWL_MINUTES) > now:
+                        return None
+                except Exception:
+                    pass
+            break
+        limit = self._budget_limit(settings)
+        if limit > 0 and self._budget_used(now) >= limit:
+            return None
+        async with self._run_lock:
+            result = await self._detail_verify_locked(settings, now)
+        if result is not None:
+            lo = float(settings.get("min_delay_seconds") or 3.0)
+            hi = max(lo, float(settings.get("max_delay_seconds") or lo))
+            self._next_allowed_at = add_seconds(self.now(), self.rng.uniform(lo, hi))
+        return result
+
+    async def _detail_verify_locked(self, settings: dict[str, Any], now: datetime) -> dict[str, Any] | None:
+        queue = self._detail_verify_queue()
+        if not queue:
+            return None
+        batch = queue[:DETAIL_VERIFY_BATCH_SIZE]
+        self._save_detail_verify_queue(queue[DETAIL_VERIFY_BATCH_SIZE:])
+        self.db.set_runtime_state(DETAIL_VERIFY_LAST_AT_KEY, to_iso(now))
+        self._current = {"task": "verify", "started_at": to_iso(now), "total": len(queue), "checked": 0}
+        result: dict[str, Any] = {
+            "status": "success",
+            "checked": 0,
+            "sold": 0,
+            "delisted": 0,
+            "online": 0,
+        }
+        try:
+            for index, entry in enumerate(batch):
+                item_id = str(entry.get("item_id") or "")
+                monitor_id = int(entry.get("monitor_id") or 0)
+                if not item_id:
+                    continue
+                if index > 0:
+                    await self._sleep(
+                        self.rng.uniform(
+                            DETAIL_VERIFY_SPACING_MIN_SECONDS,
+                            DETAIL_VERIFY_SPACING_MAX_SECONDS,
+                        )
+                    )
+                with self.db.session() as conn:
+                    monitor = repository.get_monitor(conn, monitor_id)
+                    listing = conn.execute(
+                        "SELECT id, status, last_seen_at FROM listings WHERE monitor_id = ? AND platform_item_id = ?",
+                        (monitor_id, item_id),
+                    ).fetchone()
+                if monitor is None or listing is None or listing["status"] != "active":
+                    continue
+                if item_id in self._detail_item_backoff(now):
+                    continue
+                max_age_hours = self._detail_max_age_hours(settings)
+                stale_cutoff = now - timedelta(hours=max_age_hours) if max_age_hours > 0 else None
+                if stale_cutoff is not None and listing["last_seen_at"]:
+                    try:
+                        if parse_dt(str(listing["last_seen_at"])) < stale_cutoff:
+                            self._log(
+                                None,
+                                monitor_id,
+                                "info",
+                                f"商品 {item_id} 上次在搜索中出现超过 {max_age_hours:g} 小时，跳过自动详情核实（旧链接易触发风控）",
+                            )
+                            continue
+                    except Exception:
+                        pass
+                source = self.sources.get(monitor.get("source") or "")
+                if source is None or not hasattr(source, "fetch_item_status"):
+                    continue
+                cookie = effective_cookie(settings, self.app_settings)
+                if source.name == "xianyu" and not cookie:
+                    self._log(None, monitor_id, "warn", "低频详情核实跳过：未配置闲鱼登录 Cookie")
+                    self._requeue_detail_entries(batch[index:])
+                    result["status"] = "skipped"
+                    return result
+                ctx = CrawlContext(
+                    monitor=dict(monitor),
+                    run_id=0,
+                    settings=settings,
+                    cookie=cookie,
+                    tick=self._tick,
+                    log=lambda level, msg, mid=monitor_id: self._log(None, mid, level, msg),
+                    before_request=lambda mid=monitor_id: self._before_network_request(settings, 0, mid),
+                    sleep=self._sleep,
+                )
+                self._log(
+                    None,
+                    monitor_id,
+                    "info",
+                    f"低频详情核实商品 {item_id}（队列剩余 {len(self._detail_verify_queue())} 条）",
+                )
+                result["checked"] += 1
+                self._current["checked"] = result["checked"]
+                try:
+                    status = await source.fetch_item_status(item_id, ctx)  # type: ignore[attr-defined]
+                except ChallengeDetected as exc:
+                    minutes = max(1, int(settings.get("block_cooldown_minutes") or 45))
+                    cooldown_until = self.now() + timedelta(minutes=minutes)
+                    self.db.set_runtime_state("cooldown_until", to_iso(cooldown_until))
+                    self.db.set_runtime_state("requests_since_break", 0)
+                    self._record_detail_challenge(item_id, self.now())
+                    await source.close()
+                    self._requeue_detail_entries(batch[index + 1:])
+                    result["status"] = "blocked"
+                    result["message"] = (
+                        f"详情核实商品 {item_id} 时触发平台安全校验：{exc.reason}；已停止并冷却至 {to_iso(cooldown_until)}"
+                    )
+                    self._log(
+                        None,
+                        monitor_id,
+                        "warn",
+                        f"{result['message']}；自动详情核实暂停 {DETAIL_VERIFY_PAUSE_HOURS} 小时，"
+                        f"该商品退避 {DETAIL_ITEM_BACKOFF_HOURS} 小时",
+                    )
+                    return result
+                except BudgetExceeded as exc:
+                    self._requeue_detail_entries(batch[index:])
+                    result["status"] = "partial"
+                    result["message"] = str(exc)
+                    self._log(None, monitor_id, "warn", f"低频详情核实中断：{exc}")
+                    return result
+                except asyncio.CancelledError:
+                    self._requeue_detail_entries(batch[index:])
+                    raise
+                except SourceError as exc:
+                    self._requeue_detail_entries([entry])
+                    self._log(None, monitor_id, "warn", f"核实商品 {item_id} 详情状态失败：{exc}；稍后重试")
+                    continue
+                except Exception as exc:
+                    logger.exception("unexpected detail status error")
+                    self._requeue_detail_entries([entry])
+                    self._log(
+                        None,
+                        monitor_id,
+                        "warn",
+                        f"核实商品 {item_id} 详情状态出现异常：{type(exc).__name__}: {exc}；稍后重试",
+                    )
+                    continue
+                if status == "online":
+                    result["online"] += 1
+                    self._record_detail_verified(item_id, self.now())
+                    self._log(None, monitor_id, "info", f"商品 {item_id} 详情仍为在线，保留在售状态")
+                elif status in ("sold", "delisted"):
+                    self._record_detail_verified(item_id, self.now())
+                    with self.db.session() as conn:
+                        applied = repository.apply_detail_verification(
+                            conn, int(listing["id"]), status, self.now()
+                        )
+                    if applied:
+                        result[status] += 1
+                        label = "成交" if status == "sold" else "已下架"
+                        self._log(None, monitor_id, "info", f"商品 {item_id} 核实为：{label}")
+                else:
+                    self._log(None, monitor_id, "warn", f"商品 {item_id} 返回未知状态：{status}")
+            result["message"] = (
+                f"低频详情核实完成：核实 {result['checked']} 条，成交 {result['sold']}，下架 {result['delisted']}，"
+                f"仍在线 {result['online']}，队列剩余 {len(self._detail_verify_queue())} 条"
+            )
+            self._log(None, None, "info", result["message"])
+            return result
+        finally:
+            self._current = None
+            await self._apply_pending_source_resets()
 
     async def recheck_unverified(self, monitor_id: int, *, limit: int = 20) -> dict[str, Any]:
         """逐条核实旧版遗留的“待核实”挂牌状态，区分成交、下架与恢复在售。"""
@@ -1153,6 +1500,7 @@ class CrawlerEngine:
             return result
         finally:
             self._current = None
+            await self._apply_pending_source_resets()
 
     # ---------------------------------------------------------------- probe
     async def probe_xianyu(

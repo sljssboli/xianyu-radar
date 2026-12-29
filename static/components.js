@@ -118,10 +118,11 @@
       else if (isUnverified) sub = '<div class="lr-sub">原挂牌价（待核实）</div>';
       else sub = '<div class="lr-sub">成交价' + (item.estimated ? '（估算）' : '') + '</div>';
     }
-    var canLink = !isDemo && !!item.item_url;
+    var staleLink = Radar.isStaleItemLink(item.last_seen_at) || (!isActive && Radar.isStaleItemLink(item.ended_at));
+    var canLink = !isDemo && !!item.item_url && !staleLink;
     var titleHtml = canLink
       ? '<a class="lr-title" href="' + esc(item.item_url) + '" target="_blank" rel="noopener noreferrer">' + esc(item.title) + '</a>'
-      : '<div class="lr-title">' + esc(item.title) + '</div>';
+      : '<div class="lr-title"' + (staleLink ? ' title="该链接已超过 1 天，打开闲鱼旧商品页容易触发风控，已隐藏链接"' : '') + '>' + esc(item.title) + '</div>';
     return '' +
       '<div class="listing-row' + (opts.selected ? ' selected' : '') + '" data-listing-id="' + item.id + '">' +
         (opts.selectable
@@ -155,10 +156,11 @@
     var isDemo = tx.monitor_source === 'demo';
     var kind = tx.kind || 'sold';
     var estimated = isDemo || tx.estimated;
-    var canLink = !isDemo && !!tx.item_url;
+    var staleLink = Radar.isStaleItemLink(tx.occurred_at);
+    var canLink = !isDemo && !!tx.item_url && !staleLink;
     var titleHtml = canLink
       ? '<a class="tx-title" href="' + esc(tx.item_url) + '" target="_blank" rel="noopener noreferrer" style="color:inherit">' + esc(tx.title) + '</a>'
-      : '<div class="tx-title">' + esc(tx.title) + '</div>';
+      : '<div class="tx-title"' + (staleLink ? ' title="该链接已超过 1 天，打开闲鱼旧商品页容易触发风控，已隐藏链接"' : '') + '>' + esc(tx.title) + '</div>';
     var badgeCls = 'good', badgeText = '成交', rowIcon = 'check';
     if (isDemo) {
       badgeCls = 'purple'; badgeText = '模拟成交'; rowIcon = 'box';

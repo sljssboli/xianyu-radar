@@ -36,7 +36,7 @@ goButton.addEventListener('click', async () => {
         response = await fetch(base + '/api/settings/import-cookie', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: collected.cookie, source: 'extension-popup' })
+          body: JSON.stringify({ text: collected.cookie, source: 'extension-popup', user_agent: navigator.userAgent })
         });
         break;
       } catch (err) {
