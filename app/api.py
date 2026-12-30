@@ -616,7 +616,8 @@ def create_app(
             "info",
             f"更新监控项「{detail['name']}」"
             + ("，数据源变更后已清空旧行情数据" if source_changed else "")
-            + (f"，按当前筛选规则清理 {pruned_filtered} 条不符合条件的挂牌" if pruned_filtered else ""),
+            + (f"，按当前筛选规则清理 {pruned_filtered} 条不符合条件的挂牌" if pruned_filtered else "")
+            + ("，下次巡检将清空原有挂牌（仅保留收藏与已排除）" if detail.get("reset_listings_pending") else ""),
             monitor_id=monitor_id,
         )
         detail["data_reset"] = source_changed
@@ -878,7 +879,9 @@ def create_app(
             if not any(name.lower() == seller.lower() for name in sellers):
                 sellers.append(seller)
             filters["exclude_sellers"] = sellers
-            updated = repository.update_monitor(conn, monitor_id, {"filters": filters}, now)
+            updated = repository.update_monitor(
+                conn, monitor_id, {"filters": filters}, now, mark_listings_reset=False
+            )
             pruned = 0
             if updated is not None:
                 source_obj = crawler.sources.get(updated.get("source") or "")
@@ -956,6 +959,30 @@ def create_app(
     ) -> dict[str, Any]:
         with _db(request).session() as conn:
             items = repository.get_logs(conn, after_id=after_id, limit=limit, run_id=run_id)
+        return {"items": items}
+
+    @app.get("/api/verify-runs")
+    def verify_runs(
+        request: Request,
+        limit: int = Query(20, ge=1, le=100),
+        monitor_id: int | None = Query(None),
+    ) -> dict[str, Any]:
+        with _db(request).session() as conn:
+            if monitor_id is not None:
+                items = repository.get_verify_runs_for_monitor(conn, monitor_id, limit)
+            else:
+                items = repository.get_verify_runs(conn, limit)
+        return {"items": items}
+
+    @app.get("/api/verify-logs")
+    def verify_logs(
+        request: Request,
+        after_id: int = Query(0, ge=0),
+        limit: int = Query(120, ge=1, le=300),
+        run_id: int | None = Query(None),
+    ) -> dict[str, Any]:
+        with _db(request).session() as conn:
+            items = repository.get_verify_logs(conn, after_id=after_id, limit=limit, run_id=run_id)
         return {"items": items}
 
     # ----------------------------------------------------------------- settings

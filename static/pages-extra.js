@@ -252,16 +252,18 @@
   }
 
   Radar.pages.runs = async function (ctx) {
-    var tab = ['runs', 'logs'].indexOf(ctx.query.tab) >= 0 ? ctx.query.tab : 'runs';
+    var tab = ['runs', 'verify', 'logs'].indexOf(ctx.query.tab) >= 0 ? ctx.query.tab : 'runs';
     var monitorsRes = await Radar.api.monitors();
     if (!ctx.alive()) return;
     var monitors = monitorsRes.items || [];
     var monitorId = ctx.query.monitor ? Number(ctx.query.monitor) : null;
     if (monitorId && !monitors.some(function (m) { return Number(m.id) === monitorId; })) monitorId = null;
     var runFilter = ctx.query.run ? Number(ctx.query.run) : null;
+    var verifyRunFilter = ctx.query.vrun ? Number(ctx.query.vrun) : null;
 
     var tabsBar = [
       { key: 'runs', label: '巡检记录', icon: 'database' },
+      { key: 'verify', label: '详情核实', icon: 'shield' },
       { key: 'logs', label: '运行日志', icon: 'activity' }
     ].map(function (t) {
       return '<button type="button" class="tab' + (tab === t.key ? ' active' : '') + '" data-act-tab="' + t.key + '">' + icon(t.icon, 'xs') + t.label + '</button>';
@@ -287,13 +289,13 @@
     ctx.root.querySelectorAll('[data-act-tab]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var next = btn.getAttribute('data-act-tab');
-        Radar.setQuery({ tab: next === 'runs' ? null : next, run: null });
+        Radar.setQuery({ tab: next === 'runs' ? null : next, run: null, vrun: null });
         ctx.reload();
       });
     });
     var monSelect = ctx.root.querySelector('#activity-monitor');
     monSelect.addEventListener('change', function () {
-      Radar.setQuery({ monitor: monSelect.value || null, run: null });
+      Radar.setQuery({ monitor: monSelect.value || null, run: null, vrun: null });
       ctx.reload();
     });
 
@@ -327,7 +329,58 @@
       panel.querySelectorAll('tr[data-run-open]').forEach(function (tr) {
         tr.addEventListener('click', function (e) {
           if (e.target.closest && e.target.closest('a')) return;
-          Radar.setQuery({ tab: 'logs', run: tr.getAttribute('data-run-open') });
+          Radar.setQuery({ tab: 'logs', run: tr.getAttribute('data-run-open'), vrun: null });
+          ctx.reload();
+        });
+      });
+    }
+
+    // ------------------------------------------------------------ verify
+    if (tab === 'verify') {
+      var vrRes = await Radar.api.verifyRuns({ limit: 40, monitor_id: monitorId || undefined });
+      if (!ctx.alive()) return;
+      var vruns = vrRes.items || [];
+      var selectedVerifyId = verifyRunFilter || (vruns[0] ? vruns[0].id : null);
+      var vlogs = [];
+      if (selectedVerifyId) {
+        var vlogRes = await Radar.api.verifyLogs({ run_id: selectedVerifyId, limit: 300 }).catch(function () { return { items: [] }; });
+        if (!ctx.alive()) return;
+        vlogs = vlogRes.items || [];
+      }
+      var vTable = vruns.length
+        ? '<div class="page-head-info mb-12">最近 ' + vruns.length + ' 次详情核实 · 点击某一行查看该次核实日志（仅由核实队列发起，与巡检分开）</div>' +
+          '<div class="table-wrap"><table class="data-table"><thead><tr>' +
+            '<th>开始时间</th><th>监控项</th><th>状态</th><th class="num">耗时</th><th class="num">核实</th><th class="num">成交</th><th class="num">已下架</th><th class="num">仍在线</th><th>说明</th>' +
+          '</tr></thead><tbody>' +
+          vruns.map(function (r) {
+            return '<tr class="clickable' + (r.id === selectedVerifyId ? ' selected-run' : '') + '" data-vrun-open="' + r.id + '">' +
+              '<td class="nowrap" title="' + fmtFull(r.started_at) + '">' + fmtTime(r.started_at) + '</td>' +
+              '<td class="nowrap">' + (r.monitor_id ? '<a href="#/monitors/' + r.monitor_id + '" style="color:var(--accent);font-weight:600">' + esc(r.monitor_name || ('#' + r.monitor_id)) + '</a>' : esc(r.monitor_name || '—')) + '</td>' +
+              '<td>' + runStatusHtml(r.status) + '</td>' +
+              '<td class="num">' + (r.duration_ms !== null && r.duration_ms !== undefined ? Radar.fmtDurationMs(r.duration_ms) : '—') + '</td>' +
+              '<td class="num">' + fmtInt(r.checked) + '</td>' +
+              '<td class="num">' + fmtInt(r.sold) + '</td>' +
+              '<td class="num">' + fmtInt(r.delisted) + '</td>' +
+              '<td class="num">' + fmtInt(r.online) + '</td>' +
+              '<td class="msg">' + esc(r.message || '') + '</td>' +
+            '</tr>';
+          }).join('') +
+          '</tbody></table></div>'
+        : '<div class="empty"><div class="empty-icon">' + icon('shield') + '</div><strong>暂无详情核实记录</strong><span>巡检发现消失的挂牌并进入核实队列后，这里会出现每次核实（确认成交 / 已下架）的明细。</span></div>';
+
+      var vlogsHtml = vlogs.length
+        ? vlogs.map(function (l) {
+            return '<div class="log-row lvl-' + esc(l.level) + '"><span class="log-time">' + fmtTime(l.created_at, true) + '</span>' + Radar.levelBadge(l.level) + '<span class="log-msg">' + esc(l.message) + '</span></div>';
+          }).join('')
+        : '<div class="text-muted" style="padding:14px;color:var(--muted);font-size:13px">该次核实没有日志记录。</div>';
+
+      panel.innerHTML = vTable +
+        (selectedVerifyId ? '<div class="card" style="margin-top:14px"><div class="card-head"><div><div class="card-title">' + icon('shield') + '核实日志 <span class="badge muted">详情核实 #' + selectedVerifyId + '</span></div><div class="card-sub">共 ' + vlogs.length + ' 条</div></div></div><div class="log-view" style="margin:0 14px 14px">' + vlogsHtml + '</div></div>' : '');
+
+      panel.querySelectorAll('tr[data-vrun-open]').forEach(function (tr) {
+        tr.addEventListener('click', function (e) {
+          if (e.target.closest && e.target.closest('a')) return;
+          Radar.setQuery({ vrun: tr.getAttribute('data-vrun-open') });
           ctx.reload();
         });
       });
@@ -349,7 +402,7 @@
         if (scrollBottom) logView.scrollTop = logView.scrollHeight;
       }
       function updateInfo(extra) {
-        logsInfo.innerHTML = (runFilter ? '正在查看巡检 <b>#' + runFilter + '</b> 的日志' : '最近运行日志 · 每 4 秒自动追加新日志' + (extra ? ' · ' + extra : '')) +
+        logsInfo.innerHTML = (runFilter ? '正在查看记录 <b>#' + runFilter + '</b> 的日志' : '最近运行日志 · 每 4 秒自动追加新日志' + (extra ? ' · ' + extra : '')) +
           (runFilter ? ' · <a href="#/runs?tab=logs" style="color:var(--accent);font-weight:600">查看全部实时日志</a>' : '');
       }
 

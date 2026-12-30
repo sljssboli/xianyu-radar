@@ -882,6 +882,9 @@
         Radar.closeModal();
         var pruned = result && result.filtered_pruned ? Number(result.filtered_pruned) : 0;
         Radar.toast('已追加筛选规则并保存' + (pruned ? '，清理了 ' + pruned + ' 条不符合新规则的挂牌' : ''), 'success', 3800);
+        if (result && result.reset_listings_pending) {
+          Radar.toast('规则已更新：下次巡检会清空原有挂牌（收藏与已排除的除外）', 'info', 4200);
+        }
         if (opts.onApplied) await opts.onApplied(result);
         else await Radar.refreshRoute({ scroll: false });
       } catch (err) {
@@ -983,6 +986,9 @@
             Radar.closeModal();
             if (monitor) {
               Radar.toast('已保存监控项修改', 'success', 2000);
+              if (result && result.reset_listings_pending) {
+                Radar.toast('筛选规则已更新：下次巡检会清空原有挂牌（收藏与已排除的除外）', 'info', 4200);
+              }
               await Radar.refreshRoute({ scroll: false });
             } else {
               Radar.toast('已新增监控项', 'success', 2000);

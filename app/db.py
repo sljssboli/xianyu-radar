@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS monitors (
     is_favorite INTEGER NOT NULL DEFAULT 0,
     filters_json TEXT NOT NULL DEFAULT '{}',
     notes TEXT NOT NULL DEFAULT '',
+    reset_listings_pending INTEGER NOT NULL DEFAULT 0,
     last_crawled_at TEXT,
     next_crawl_at TEXT,
     created_at TEXT NOT NULL,
@@ -128,6 +129,36 @@ CREATE TABLE IF NOT EXISTS crawl_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_logs_created ON crawl_logs(created_at);
 
+CREATE TABLE IF NOT EXISTS verify_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    monitor_id INTEGER REFERENCES monitors(id) ON DELETE SET NULL,
+    monitor_name TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'xianyu',
+    status TEXT NOT NULL DEFAULT 'running',
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    duration_ms INTEGER,
+    checked INTEGER NOT NULL DEFAULT 0,
+    sold INTEGER NOT NULL DEFAULT 0,
+    delisted INTEGER NOT NULL DEFAULT 0,
+    online INTEGER NOT NULL DEFAULT 0,
+    message TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_verify_runs_started ON verify_runs(started_at);
+CREATE INDEX IF NOT EXISTS idx_verify_runs_monitor ON verify_runs(monitor_id, id);
+
+CREATE TABLE IF NOT EXISTS verify_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    verify_run_id INTEGER,
+    monitor_id INTEGER,
+    level TEXT NOT NULL DEFAULT 'info',
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_verify_logs_created ON verify_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_verify_logs_run ON verify_logs(verify_run_id);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -168,8 +199,17 @@ class Database:
     def init_schema(self) -> None:
         with self.session() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._ensure_monitor_columns(conn)
             self._ensure_listing_columns(conn)
             self._migrate_legacy_xianyu_ends(conn)
+
+    @staticmethod
+    def _ensure_monitor_columns(conn: sqlite3.Connection) -> None:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(monitors)")}
+        if "reset_listings_pending" not in columns:
+            conn.execute(
+                "ALTER TABLE monitors ADD COLUMN reset_listings_pending INTEGER NOT NULL DEFAULT 0"
+            )
 
     @staticmethod
     def _ensure_listing_columns(conn: sqlite3.Connection) -> None:

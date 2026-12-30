@@ -157,6 +157,54 @@ def run(coro):
     return asyncio.run(coro)
 
 
+def test_filter_change_wipes_old_listings_on_next_crawl_and_keeps_favorites(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock, max_pages=1)
+    source = ScriptedSource(
+        [CrawlPage(items=[dto("A1", 350.0), dto("A2", 360.0), dto("A3", 370.0)], has_more=False)]
+    )
+    engine, _sleeps = make_engine(db, app_settings, clock, source)
+
+    first = run(engine.run_monitor(monitor["id"]))
+    assert first["new_items"] == 3
+    with db.session() as conn:
+        rows = {
+            row["platform_item_id"]: row
+            for row in conn.execute("SELECT id, platform_item_id FROM listings WHERE monitor_id = ?", (monitor["id"],))
+        }
+        repository.toggle_listing_favorite(conn, int(rows["A2"]["id"]), True, clock())
+        repository.set_listing_excluded(conn, int(rows["A3"]["id"]), True)
+        # 只改名称、或保存完全相同的规则都不会触发清空旧挂牌
+        assert repository.update_monitor(conn, monitor["id"], {"name": "改名后的品类"}, clock())[
+            "reset_listings_pending"
+        ] is False
+        assert repository.update_monitor(conn, monitor["id"], {"filters": {}}, clock())[
+            "reset_listings_pending"
+        ] is False
+        updated = repository.update_monitor(conn, monitor["id"], {"filters": {"max_price": 400}}, clock())
+        assert updated["reset_listings_pending"] is True
+
+    clock.advance(minutes=31)
+    source.pages = [CrawlPage(items=[dto("B1", 380.0)], has_more=False)]
+    second = run(engine.run_monitor(monitor["id"]))
+    assert second["status"] == "success"
+    with db.session() as conn:
+        rows = {
+            row["platform_item_id"]: row
+            for row in conn.execute(
+                "SELECT platform_item_id, status, is_favorite FROM listings WHERE monitor_id = ?", (monitor["id"],)
+            )
+        }
+        monitor_after = repository.get_monitor(conn, monitor["id"])
+        logs = [row["message"] for row in repository.get_logs(conn, run_id=second["id"], limit=50)]
+    assert "A1" not in rows  # 新规则以前的挂牌直接清空
+    assert rows["B1"]["status"] == "active"
+    assert rows["A2"]["is_favorite"] == 1  # 收藏保留
+    assert rows["A3"]["status"] == "excluded"  # 手动排除保留
+    assert monitor_after["reset_listings_pending"] is False
+    assert any("清空此前的 1 条挂牌" in message and "保留收藏/已排除 2 条" in message for message in logs)
+
+
 def test_demo_run_success_creates_snapshot_and_schedule(app_settings, db):
     clock = FakeClock()
     seed.seed_demo(db, clock())
@@ -465,6 +513,26 @@ def test_detail_status_separates_sold_delisted_and_online(app_settings, db):
     assert engine.status()["detail_verify"]["queue"] == 0
     assert run(engine.scheduler_tick()) is None
 
+    # 详情核实单独记录在 verify_runs / verify_logs，不与巡检记录、巡检日志混在一起
+    with db.session() as conn:
+        verify_runs = repository.get_verify_runs(conn, 10)
+        crawl_runs = repository.get_runs(conn, 10)
+    assert len(verify_runs) == 1
+    verify_run = verify_runs[0]
+    assert verify_run["status"] == "success"
+    assert verify_run["monitor_id"] == monitor["id"]
+    assert verify_run["checked"] == 3
+    assert verify_run["sold"] == 1
+    assert verify_run["delisted"] == 1
+    assert verify_run["online"] == 1
+    assert all(r["trigger"] != "verify" for r in crawl_runs)
+    with db.session() as conn:
+        verify_logs = repository.get_verify_logs(conn, run_id=verify_run["id"], limit=50)
+        crawl_logs = repository.get_logs(conn, limit=300)
+    assert any("核实为：成交" in log["message"] for log in verify_logs)
+    assert any("核实为：已下架" in log["message"] for log in verify_logs)
+    assert not any("核实为" in log.get("message", "") for log in crawl_logs)
+
     with db.session() as conn:
         rows = {
             r["platform_item_id"]: r["status"]
@@ -509,6 +577,9 @@ def test_detail_challenge_stops_and_keeps_unchecked_listings_active(app_settings
     assert blocked["status"] == "blocked"
     assert second_source.status_calls == ["B", "C"]
     assert engine.status()["cooldown_until"] is not None
+    with db.session() as conn:
+        verify_runs = repository.get_verify_runs(conn, 10)
+    assert len(verify_runs) == 1 and verify_runs[0]["status"] == "blocked"
     with db.session() as conn:
         rows = {
             r["platform_item_id"]: r["status"]

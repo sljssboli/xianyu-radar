@@ -282,6 +282,8 @@
     clearCooldown: function () { return request('POST', '/api/crawler/clear-cooldown'); },
     runs: function (params) { return request('GET', '/api/runs' + buildQuery(params)); },
     logs: function (params) { return request('GET', '/api/logs' + buildQuery(params)); },
+    verifyRuns: function (params) { return request('GET', '/api/verify-runs' + buildQuery(params)); },
+    verifyLogs: function (params) { return request('GET', '/api/verify-logs' + buildQuery(params)); },
     settings: function () { return request('GET', '/api/settings'); },
     saveCrawlerSettings: function (body) { return request('PUT', '/api/settings/crawler', body); },
     saveAISettings: function (body) { return request('PUT', '/api/settings/ai', body); },
@@ -382,7 +384,7 @@
     detail: { title: '监控详情', subtitle: '价格曲线、挂牌商品、成交与频率分析' },
     favorites: { title: '收藏夹', subtitle: '收藏的品类与商品，对比收藏价与当前价格' },
     activity: { title: '买卖动态', subtitle: '成交与下架记录' },
-    runs: { title: '巡检与日志', subtitle: '巡检记录与运行日志' },
+    runs: { title: '巡检与日志', subtitle: '巡检记录、详情核实与运行日志' },
     settings: { title: '设置', subtitle: '多端访问、拟人化节奏、闲鱼数据源与系统信息' }
   };
   Radar.PAGE_META = PAGE_META;

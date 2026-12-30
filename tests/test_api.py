@@ -422,6 +422,37 @@ def test_filter_update_immediately_prunes_excluded_active_listings(client, db):
     assert client.get(f"/api/monitors/{monitor_id}/transactions").json()["items"] == []
 
 
+def test_filter_update_marks_listings_reset_pending(client):
+    r = client.post(
+        "/api/monitors",
+        json={
+            "name": "规则更新刷新挂牌",
+            "keyword": "RTX 5060 8G 显卡",
+            "source": "xianyu",
+            "run_now": False,
+            "filters": {"exclude_keywords": ["求购"]},
+        },
+    )
+    assert r.status_code == 201, r.text
+    created = r.json()
+    monitor_id = created["id"]
+    assert created["reset_listings_pending"] is False
+
+    same = client.patch(f"/api/monitors/{monitor_id}", json={"filters": {"exclude_keywords": ["求购"]}})
+    assert same.status_code == 200, same.text
+    assert same.json()["reset_listings_pending"] is False
+
+    changed = client.patch(
+        f"/api/monitors/{monitor_id}", json={"filters": {"exclude_keywords": ["求购", "进水"]}}
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["reset_listings_pending"] is True
+
+    renamed = client.patch(f"/api/monitors/{monitor_id}", json={"name": "改名不改变规则"})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["reset_listings_pending"] is True  # 已待刷新的标记在巡检前保持
+
+
 def test_block_seller_adds_filter_and_prunes_listings(client, db):
     from app import repository
     from app.sources.base import ListingDTO
@@ -465,6 +496,7 @@ def test_block_seller_adds_filter_and_prunes_listings(client, db):
     assert detail["filtered_pruned"] == 2
     assert detail["filters"]["exclude_sellers"] == ["卖家甲", "卖家乙", "安家顾问_姜姐"]
     assert detail["counts"]["active"] == 1
+    assert detail["reset_listings_pending"] is False  # 屏蔽卖家只清理该卖家，不触发下次巡检全量刷新
     remaining = client.get(f"/api/monitors/{monitor_id}/listings?status=active").json()
     assert [item["platform_item_id"] for item in remaining["items"]] == ["S3"]
     assert client.post("/api/listings/999999/block-seller").status_code == 404
@@ -526,6 +558,43 @@ def test_init_schema_adds_published_at_column_to_legacy_listings(tmp_path):
     with db.session() as conn:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(listings)")}
     assert "published_at" in columns
+
+
+def test_verify_runs_and_logs_are_separate_from_crawl(client, db):
+    from app import repository
+    from app.timeutil import local_now
+
+    now = local_now()
+    with db.session() as conn:
+        run_id = repository.create_verify_run(
+            conn, monitor_id=1, monitor_name="DDR5 SO 5600 16G", source="xianyu", now=now
+        )
+        repository.add_verify_log(conn, run_id, "info", "详情核实商品 X 核实为：成交", now, monitor_id=1)
+        repository.finish_verify_run(
+            conn,
+            run_id,
+            status="success",
+            started=now,
+            now=now,
+            message="低频详情核实完成：核实 1 条，成交 1",
+            checked=1,
+            sold=1,
+        )
+
+    verify_runs = client.get("/api/verify-runs").json()["items"]
+    assert len(verify_runs) == 1
+    assert verify_runs[0]["id"] == run_id
+    assert verify_runs[0]["sold"] == 1 and verify_runs[0]["checked"] == 1
+    assert client.get("/api/verify-runs?monitor_id=1").json()["items"][0]["id"] == run_id
+    assert client.get("/api/verify-runs?monitor_id=999").json()["items"] == []
+
+    verify_logs = client.get(f"/api/verify-logs?run_id={run_id}").json()["items"]
+    assert any("核实为：成交" in log["message"] for log in verify_logs)
+
+    crawl_logs = client.get("/api/logs?limit=300").json()["items"]
+    assert all("核实为" not in log["message"] for log in crawl_logs)
+    crawl_runs = client.get("/api/runs?limit=100").json()["items"]
+    assert all(r["trigger"] != "verify" for r in crawl_runs)
 
 
 def test_create_monitor_without_run_and_xianyu_without_cookie(client):

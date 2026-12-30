@@ -225,7 +225,7 @@
       ctx.root.innerHTML = notFoundHtml(ctx.params.id);
       return;
     }
-    var tab = ['chart', 'listings', 'deals', 'frequency', 'runs'].indexOf(ctx.query.tab) >= 0 ? ctx.query.tab : 'chart';
+    var tab = ['chart', 'listings', 'deals', 'frequency', 'runs', 'verify'].indexOf(ctx.query.tab) >= 0 ? ctx.query.tab : 'chart';
     var range = ['24h', '7d', '30d', 'all'].indexOf(ctx.query.range) >= 0 ? ctx.query.range : '7d';
     var listStatus = ['active', 'sold', 'delisted', 'unverified', 'excluded', 'all'].indexOf(ctx.query.status) >= 0 ? ctx.query.status : 'active';
     var listSort = ['price_asc', 'price_desc', 'newest', 'want', 'first_seen'].indexOf(ctx.query.sort) >= 0 ? ctx.query.sort : 'price_asc';
@@ -248,9 +248,9 @@
     var freq = series ? series.frequency : null;
 
     var tabLabels = {
-      chart: '价格曲线', listings: '挂牌商品', deals: '成交记录', frequency: '频率分析', runs: '巡检记录'
+      chart: '价格曲线', listings: '挂牌商品', deals: '成交记录', frequency: '频率分析', runs: '巡检记录', verify: '详情核实'
     };
-    var tabsHtml = ['chart', 'listings', 'deals', 'frequency', 'runs'].map(function (key) {
+    var tabsHtml = ['chart', 'listings', 'deals', 'frequency', 'runs', 'verify'].map(function (key) {
       var count = '';
       if (key === 'listings') count = '<span class="count">' + fmtInt(m.counts.active) + '</span>';
       if (key === 'runs') count = '<span class="count">' + fmtInt((m.recent_runs || []).length) + '</span>';
@@ -278,6 +278,10 @@
           '<div><strong>当前是演示数据源（内置模拟）：</strong>这里的商品、价格、卖家、成交与曲线全部由内置模型生成，<strong>不是闲鱼真实行情</strong>，在闲鱼上找不到对应商品，也不提供站外链接。想抓取真实价格，请先到「设置」保存闲鱼登录 Cookie，再切换数据源。</div>' +
           '<button type="button" class="btn primary sm" data-action="monitor-edit" data-id="' + m.id + '">' + icon('swap', 'xs') + '<span>切换为闲鱼数据源</span></button>' +
         '</div>'
+      : '';
+    var resetBanner = m.reset_listings_pending
+      ? '<div class="info-banner warn reset-banner">' + icon('alert') +
+          '<div><strong>筛选规则已更新：</strong>下次巡检（定时或「立即巡检」）开始时会<b>清空此前的全部挂牌</b>，只保留收藏与已排除的记录，本次巡检结果将作为新的挂牌数据。</div></div>'
       : '';
     var lastRunBanner = '';
     if (lastRun && ['failed', 'blocked', 'partial', 'skipped'].indexOf(lastRun.status) >= 0) {
@@ -318,6 +322,7 @@
           '</div>' +
         '</div>' +
         demoBanner +
+        resetBanner +
         lastRunBanner +
         '<div class="stat-grid">' + statCards + '</div>' +
         '<div>' +
@@ -341,6 +346,7 @@
       var patch = Object.assign({ tab: name }, extra || {});
       if (name !== 'listings') { patch.status = null; patch.sort = null; patch.fav = null; patch.q = null; }
       if (name !== 'runs') patch.run = null;
+      if (name !== 'verify') patch.vrun = null;
       Radar.setQuery(patch);
       ctx.reload();
     }
@@ -751,6 +757,65 @@
 
       currentActions['open-run'] = function (el) {
         Radar.setQuery({ run: el.getAttribute('data-run') });
+        ctx.reload();
+      };
+    }
+
+    // --------------------------------------------------------- verify tab
+    if (tab === 'verify') {
+      var vrRes = await Radar.api.verifyRuns({ monitor_id: id, limit: 20 });
+      if (!ctx.alive()) return;
+      var vruns = vrRes.items || [];
+      var selectedVrunId = ctx.query.vrun ? Number(ctx.query.vrun) : (vruns[0] ? vruns[0].id : null);
+      var vlogs = [];
+      if (selectedVrunId) {
+        var vlogRes = await Radar.api.verifyLogs({ run_id: selectedVrunId, limit: 300 }).catch(function () { return { items: [] }; });
+        if (!ctx.alive()) return;
+        vlogs = vlogRes.items || [];
+      }
+      var vrunsTable = vruns.length
+        ? '<div class="table-wrap"><table class="data-table"><thead><tr>' +
+            '<th>开始时间</th><th>状态</th><th class="num">耗时</th><th class="num">核实</th><th class="num">成交</th><th class="num">已下架</th><th class="num">仍在线</th><th>说明</th>' +
+          '</tr></thead><tbody>' +
+          vruns.map(function (r) {
+            return '<tr class="clickable' + (r.id === selectedVrunId ? ' selected-run' : '') + '" data-action="open-vrun" data-vrun="' + r.id + '">' +
+              '<td class="nowrap" title="' + fmtFull(r.started_at) + '">' + fmtTime(r.started_at) + '</td>' +
+              '<td>' + runStatusHtml(r.status) + '</td>' +
+              '<td class="num">' + (r.duration_ms !== null && r.duration_ms !== undefined ? Radar.fmtDurationMs(r.duration_ms) : '—') + '</td>' +
+              '<td class="num">' + fmtInt(r.checked) + '</td>' +
+              '<td class="num">' + fmtInt(r.sold) + '</td>' +
+              '<td class="num">' + fmtInt(r.delisted) + '</td>' +
+              '<td class="num">' + fmtInt(r.online) + '</td>' +
+              '<td class="msg">' + esc(r.message || '') + '</td>' +
+            '</tr>';
+          }).join('') +
+          '</tbody></table></div>'
+        : '<div class="empty"><div class="empty-icon">' + icon('shield') + '</div><strong>暂无详情核实记录</strong><span>搜索中消失的挂牌进入核实队列后，这里会出现每次核实（确认成交 / 已下架）的明细。</span></div>';
+
+      var selectedVrun = null;
+      for (var vi = 0; vi < vruns.length; vi++) {
+        if (vruns[vi].id === selectedVrunId) { selectedVrun = vruns[vi]; break; }
+      }
+      var vlogsHtml = vlogs.length
+        ? vlogs.map(function (l) {
+            return '<div class="log-row lvl-' + esc(l.level) + '"><span class="log-time">' + fmtTime(l.created_at, true) + '</span>' + Radar.levelBadge(l.level) + '<span class="log-msg">' + esc(l.message) + '</span></div>';
+          }).join('')
+        : '<div class="text-muted" style="padding:14px;color:var(--muted);font-size:13px">该次核实没有日志记录。</div>';
+      var vNotice = '';
+      if (selectedVrun && (selectedVrun.status === 'failed' || selectedVrun.status === 'blocked' || selectedVrun.status === 'skipped' || selectedVrun.status === 'partial')) {
+        vNotice = '<div class="notice ' + ((selectedVrun.status === 'failed' || selectedVrun.status === 'blocked') ? 'bad' : 'warn') + '" style="margin:0 14px 10px">' + icon('alert') +
+          '<div><strong>详情核实' + ({ failed: '失败', blocked: '触发风控', skipped: '已跳过', partial: '部分完成' }[selectedVrun.status] || selectedVrun.status) + '：</strong>' + esc(selectedVrun.message || '') + '</div></div>';
+      }
+
+      panel.innerHTML =
+        '<div class="card">' +
+          '<div class="card-head"><div><div class="card-title">' + icon('shield') + '详情核实记录</div><div class="card-sub">最近 ' + vruns.length + ' 次详情核实 · 仅统计从核实队列发起的详情查证（确认成交 / 已下架）</div></div></div>' +
+          vrunsTable +
+        '</div>' +
+        (selectedVrunId ? '<div class="card mt-16"><div class="card-head"><div><div class="card-title">' + icon('activity') + '核实日志 <span class="badge muted">详情核实 #' + selectedVrunId + '</span></div><div class="card-sub">共 ' + vlogs.length + ' 条</div></div></div>' + vNotice + '<div class="log-view" style="margin:0 14px 14px">' + vlogsHtml + '</div></div>' : '');
+
+      currentActions['open-vrun'] = function (el) {
+        Radar.setQuery({ vrun: el.getAttribute('data-vrun') });
         ctx.reload();
       };
     }

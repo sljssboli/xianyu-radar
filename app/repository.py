@@ -51,6 +51,7 @@ def _monitor_row(row: sqlite3.Row) -> dict[str, Any]:
     result["filters"] = filters if isinstance(filters, dict) else {}
     result["enabled"] = bool(result.get("enabled"))
     result["is_favorite"] = bool(result.get("is_favorite"))
+    result["reset_listings_pending"] = bool(result.get("reset_listings_pending"))
     if result.get("target_price") is not None:
         result["target_price"] = float(result["target_price"])
     return result
@@ -100,7 +101,20 @@ def create_monitor(conn: sqlite3.Connection, data: dict[str, Any], now: datetime
     return created
 
 
-def update_monitor(conn: sqlite3.Connection, monitor_id: int, patch: dict[str, Any], now: datetime) -> dict[str, Any] | None:
+def _filters_equal(left: Any, right: Any) -> bool:
+    return json.dumps(left or {}, sort_keys=True, ensure_ascii=False) == json.dumps(
+        right or {}, sort_keys=True, ensure_ascii=False
+    )
+
+
+def update_monitor(
+    conn: sqlite3.Connection,
+    monitor_id: int,
+    patch: dict[str, Any],
+    now: datetime,
+    *,
+    mark_listings_reset: bool = True,
+) -> dict[str, Any] | None:
     existing = get_monitor(conn, monitor_id)
     if existing is None:
         return None
@@ -112,7 +126,10 @@ def update_monitor(conn: sqlite3.Connection, monitor_id: int, patch: dict[str, A
         column = "filters_json" if field == "filters" else field
         value = patch[field]
         if field == "filters":
-            value = json.dumps(value or {}, ensure_ascii=False)
+            new_filters = value or {}
+            if mark_listings_reset and not _filters_equal(new_filters, existing.get("filters")):
+                sets.append("reset_listings_pending = 1")
+            value = json.dumps(new_filters, ensure_ascii=False)
         elif field in ("enabled", "is_favorite"):
             value = 1 if value else 0
         elif field == "target_price":
@@ -1113,6 +1130,138 @@ def create_run(conn: sqlite3.Connection, monitor: dict[str, Any], trigger: str, 
     return int(cur.lastrowid)
 
 
+def create_verify_run(
+    conn: sqlite3.Connection,
+    *,
+    monitor_id: int | None,
+    monitor_name: str,
+    source: str,
+    now: datetime,
+) -> int:
+    """详情核实批次记录，独立于巡检的 verify_runs / verify_logs 表。"""
+    cur = conn.execute(
+        "INSERT INTO verify_runs(monitor_id, monitor_name, source, status, started_at) "
+        "VALUES (?, ?, ?, 'running', ?)",
+        (monitor_id, monitor_name, source, to_iso(now)),
+    )
+    return int(cur.lastrowid)
+
+
+def finish_verify_run(
+    conn: sqlite3.Connection,
+    run_id: int,
+    *,
+    status: str,
+    started: datetime,
+    now: datetime,
+    message: str,
+    checked: int = 0,
+    sold: int = 0,
+    delisted: int = 0,
+    online: int = 0,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    duration_ms = max(0, int((now - started).total_seconds() * 1000))
+    conn.execute(
+        "UPDATE verify_runs SET status = ?, finished_at = ?, duration_ms = ?, checked = ?, sold = ?, "
+        "delisted = ?, online = ?, message = ?, details_json = ? WHERE id = ?",
+        (
+            status,
+            to_iso(now),
+            duration_ms,
+            checked,
+            sold,
+            delisted,
+            online,
+            message[:500],
+            json.dumps(details or {}, ensure_ascii=False),
+            run_id,
+        ),
+    )
+    row = conn.execute("SELECT * FROM verify_runs WHERE id = ?", (run_id,)).fetchone()
+    return _verify_run_row(row)
+
+
+def _verify_run_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    item = dict(row)
+    try:
+        item["details"] = json.loads(item.pop("details_json", "{}") or "{}")
+    except json.JSONDecodeError:
+        item["details"] = {}
+    return item
+
+
+def get_verify_runs(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM verify_runs ORDER BY id DESC LIMIT ?", (max(1, min(int(limit), 100)),)
+    ).fetchall()
+    return [_verify_run_row(row) or {} for row in rows]
+
+
+def get_verify_runs_for_monitor(
+    conn: sqlite3.Connection, monitor_id: int, limit: int = 10
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM verify_runs WHERE monitor_id = ? ORDER BY id DESC LIMIT ?",
+        (monitor_id, max(1, min(int(limit), 100))),
+    ).fetchall()
+    return [_verify_run_row(row) or {} for row in rows]
+
+
+def add_verify_log(
+    conn: sqlite3.Connection,
+    verify_run_id: int | None,
+    level: str,
+    message: str,
+    now: datetime,
+    *,
+    monitor_id: int | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO verify_logs(verify_run_id, monitor_id, level, message, created_at) VALUES (?, ?, ?, ?, ?)",
+        (verify_run_id, monitor_id, level, message, to_iso(now)),
+    )
+
+
+def get_verify_logs(
+    conn: sqlite3.Connection,
+    *,
+    after_id: int = 0,
+    limit: int = 120,
+    run_id: int | None = None,
+) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit), 300))
+    where = ["l.id > ?"]
+    params: list[Any] = [int(after_id)]
+    if run_id is not None:
+        where.append("l.verify_run_id = ?")
+        params.append(int(run_id))
+    where_sql = " AND ".join(where)
+    if after_id > 0:
+        rows = conn.execute(
+            f"""
+            SELECT l.*, m.name AS monitor_name FROM verify_logs l
+            LEFT JOIN monitors m ON m.id = l.monitor_id
+            WHERE {where_sql} ORDER BY l.id ASC LIMIT ?
+            """,
+            [*params, limit],
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""
+            SELECT * FROM (
+                SELECT l.*, m.name AS monitor_name FROM verify_logs l
+                LEFT JOIN monitors m ON m.id = l.monitor_id
+                WHERE {where_sql} ORDER BY l.id DESC LIMIT ?
+            ) ORDER BY id ASC
+            """,
+            [*params, limit],
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def finish_run(
     conn: sqlite3.Connection,
     run_id: int,
@@ -1237,6 +1386,25 @@ def get_runs_for_monitor(conn: sqlite3.Connection, monitor_id: int, limit: int =
     return [_run_row(row) or {} for row in rows]
 
 
+def reset_monitor_listings(conn: sqlite3.Connection, monitor_id: int) -> tuple[int, int]:
+    """筛选规则更新后的首次巡检：清空此前抓到的全部挂牌，只保留收藏与手动排除的记录。
+
+    返回 (删除条数, 保留的收藏/排除条数)。
+    """
+    keep = conn.execute(
+        "SELECT COUNT(*) AS c FROM listings WHERE monitor_id = ? AND (is_favorite = 1 OR status = 'excluded')",
+        (monitor_id,),
+    ).fetchone()
+    stale = "SELECT id FROM listings WHERE monitor_id = ? AND is_favorite = 0 AND status != 'excluded'"
+    conn.execute(f"UPDATE transactions SET listing_id = NULL WHERE listing_id IN ({stale})", (monitor_id,))
+    conn.execute(f"DELETE FROM listing_price_history WHERE listing_id IN ({stale})", (monitor_id,))
+    cur = conn.execute(
+        "DELETE FROM listings WHERE monitor_id = ? AND is_favorite = 0 AND status != 'excluded'",
+        (monitor_id,),
+    )
+    return int(cur.rowcount or 0), int(keep["c"] if keep else 0)
+
+
 def clear_monitor_data(conn: sqlite3.Connection, monitor_id: int) -> None:
     conn.execute("DELETE FROM transactions WHERE monitor_id = ?", (monitor_id,))
     conn.execute("DELETE FROM listings WHERE monitor_id = ?", (monitor_id,))
@@ -1246,6 +1414,10 @@ def clear_monitor_data(conn: sqlite3.Connection, monitor_id: int) -> None:
 def recover_running_runs(conn: sqlite3.Connection, now: datetime) -> int:
     cur = conn.execute(
         "UPDATE crawl_runs SET status = 'failed', finished_at = ?, message = '服务重启，任务已中断' WHERE status = 'running'",
+        (to_iso(now),),
+    )
+    conn.execute(
+        "UPDATE verify_runs SET status = 'failed', finished_at = ?, message = '服务重启，任务已中断' WHERE status = 'running'",
         (to_iso(now),),
     )
     return int(cur.rowcount or 0)

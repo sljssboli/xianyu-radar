@@ -308,6 +308,13 @@ class CrawlerEngine:
     def log(self, level: str, message: str, *, monitor_id: int | None = None, run_id: int | None = None) -> None:
         self._log(run_id, monitor_id, level, message)
 
+    def _verify_log(self, verify_run_id: int | None, monitor_id: int | None, level: str, message: str) -> None:
+        """详情核实日志单独写入 verify_logs，与巡检日志（crawl_logs）互不混淆。"""
+        level = level if level in LEVEL_MAP else "info"
+        with self.db.session() as conn:
+            repository.add_verify_log(conn, verify_run_id, level, message, self.now(), monitor_id=monitor_id)
+        logger.log(LEVEL_MAP[level], "[verify=%s monitor=%s] %s", verify_run_id, monitor_id, message)
+
     # --------------------------------------------------------------- scheduler
     async def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -662,6 +669,14 @@ class CrawlerEngine:
                 rows,
             )
 
+    def _drop_detail_queue_entries(self, monitor_id: int) -> int:
+        queue = self._detail_verify_queue()
+        kept = [entry for entry in queue if int(entry.get("monitor_id") or 0) != int(monitor_id)]
+        removed = len(queue) - len(kept)
+        if removed:
+            self._save_detail_verify_queue(kept)
+        return removed
+
     def _requeue_detail_entries(self, entries: list[dict[str, Any]]) -> None:
         if not entries:
             return
@@ -717,7 +732,14 @@ class CrawlerEngine:
             return None
         return max(0, limit - self._budget_used(now))
 
-    async def _before_network_request(self, settings: dict[str, Any], run_id: int, monitor_id: int) -> None:
+    async def _before_network_request(
+        self,
+        settings: dict[str, Any],
+        run_id: int,
+        monitor_id: int,
+        *,
+        log_fn: Callable[[str, str], None] | None = None,
+    ) -> None:
         now = self.now()
         limit = self._budget_limit(settings)
         used = self._budget_used(now)
@@ -729,12 +751,11 @@ class CrawlerEngine:
             minutes = float(settings.get("long_break_minutes") or 0)
             if minutes > 0:
                 pause = minutes * 60 * self.rng.uniform(0.85, 1.15)
-                self._log(
-                    run_id,
-                    monitor_id,
-                    "info",
-                    f"已连续请求 {since_break} 次，进入 {pause / 60:.1f} 分钟长休息（拟人节奏）",
-                )
+                message = f"已连续请求 {since_break} 次，进入 {pause / 60:.1f} 分钟长休息（拟人节奏）"
+                if log_fn is not None:
+                    log_fn("info", message)
+                else:
+                    self._log(run_id, monitor_id, "info", message)
                 await self._sleep(pause)
             since_break = 0
         self.db.set_runtime_state("daily_budget", {"date": day_key(now), "count": used + 1})
@@ -911,6 +932,23 @@ class CrawlerEngine:
             "info",
             f"开始巡检「{monitor['name']}」（触发：{TRIGGER_LABELS.get(trigger, trigger)}，数据源：{source.label}）",
         )
+
+        # 规则更新后的首次巡检：旧挂牌全部作废，只保留收藏与手动排除的记录
+        if source.requires_network and self._fresh_monitor(monitor_id, monitor).get("reset_listings_pending"):
+            with self.db.session() as conn:
+                removed, kept = repository.reset_monitor_listings(conn, monitor_id)
+                conn.execute("UPDATE monitors SET reset_listings_pending = 0 WHERE id = ?", (monitor_id,))
+            dropped = self._drop_detail_queue_entries(monitor_id)
+            self._log(
+                run_id,
+                monitor_id,
+                "info",
+                f"筛选规则已更新：清空此前的 {removed} 条挂牌"
+                + (f"，保留收藏/已排除 {kept} 条" if kept else "")
+                + "，本次巡检结果作为新的挂牌数据",
+            )
+            if dropped:
+                self._log(run_id, monitor_id, "info", f"同时移除 {dropped} 条过期的详情核实队列条目")
 
         monitor_ctx = dict(monitor)
         monitor_ctx["_now"] = started
@@ -1324,6 +1362,62 @@ class CrawlerEngine:
             self.db.set_runtime_state(CRAWL_NOT_BEFORE_KEY, to_iso(self.now() + self._task_gap()))
         return result
 
+    def _start_verify_run(self, batch: list[dict[str, Any]], now: datetime) -> int:
+        monitor_ids: list[int] = []
+        for entry in batch:
+            mid = int(entry.get("monitor_id") or 0)
+            if mid and mid not in monitor_ids:
+                monitor_ids.append(mid)
+        monitor_id = monitor_ids[0] if monitor_ids else None
+        with self.db.session() as conn:
+            monitor = repository.get_monitor(conn, monitor_id) if monitor_id is not None else None
+            if monitor is not None:
+                name = str(monitor["name"])
+                if len(monitor_ids) > 1:
+                    name = f"{name} 等 {len(monitor_ids)} 个监控项"
+                return repository.create_verify_run(
+                    conn,
+                    monitor_id=int(monitor["id"]),
+                    monitor_name=name,
+                    source=str(monitor.get("source") or "xianyu"),
+                    now=now,
+                )
+            return repository.create_verify_run(
+                conn,
+                monitor_id=None,
+                monitor_name="详情核实",
+                source="xianyu",
+                now=now,
+            )
+
+    def _finish_verify_run(self, run_id: int, started: datetime, result: dict[str, Any]) -> None:
+        status = str(result.get("status") or "success")
+        if status not in ("success", "blocked", "partial", "skipped", "failed"):
+            status = "success"
+        try:
+            with self.db.session() as conn:
+                repository.finish_verify_run(
+                    conn,
+                    run_id,
+                    status=status,
+                    started=started,
+                    now=self.now(),
+                    message=str(result.get("message") or "详情核实完成"),
+                    checked=int(result.get("checked") or 0),
+                    sold=int(result.get("sold") or 0),
+                    delisted=int(result.get("delisted") or 0),
+                    online=int(result.get("online") or 0),
+                    details={
+                        "detail_checked": int(result.get("checked") or 0),
+                        "sold": int(result.get("sold") or 0),
+                        "delisted": int(result.get("delisted") or 0),
+                        "online": int(result.get("online") or 0),
+                        "queue_remaining": len(self._detail_verify_queue()),
+                    },
+                )
+        except Exception:
+            logger.exception("failed to finish detail verify run #%s", run_id)
+
     async def _detail_verify_locked(self, settings: dict[str, Any], now: datetime) -> dict[str, Any] | None:
         queue = self._detail_verify_queue()
         if not queue:
@@ -1334,6 +1428,7 @@ class CrawlerEngine:
         else:
             batch = queue
             self._save_detail_verify_queue([])
+        verify_run_id = self._start_verify_run(batch, now)
         self.db.set_runtime_state(DETAIL_VERIFY_LAST_AT_KEY, to_iso(now))
         self._current = {"task": "verify", "started_at": to_iso(now), "total": len(queue), "checked": 0}
         result: dict[str, Any] = {
@@ -1343,6 +1438,7 @@ class CrawlerEngine:
             "delisted": 0,
             "online": 0,
         }
+        self._verify_log(verify_run_id, None, "info", f"开始详情核实：本批 {len(batch)} 条，队列原有 {len(queue)} 条")
         try:
             for index, entry in enumerate(batch):
                 item_id = str(entry.get("item_id") or "")
@@ -1376,7 +1472,7 @@ class CrawlerEngine:
                         if applied:
                             result["delisted"] += 1
                         self._log(
-                            None,
+                            verify_run_id,
                             monitor_id,
                             "info",
                             f"商品 {item_id} 上次在搜索中出现超过 {max_age_hours:g} 小时，不再请求详情核实，直接标记为已下架",
@@ -1389,23 +1485,29 @@ class CrawlerEngine:
                     continue
                 cookie = effective_cookie(settings, self.app_settings)
                 if source.name == "xianyu" and not cookie:
-                    self._log(None, monitor_id, "warn", "低频详情核实跳过：未配置闲鱼登录 Cookie")
+                    self._verify_log(verify_run_id, monitor_id, "warn", "低频详情核实跳过：未配置闲鱼登录 Cookie")
                     self._requeue_detail_entries(batch[index:])
                     result["status"] = "skipped"
+                    result["message"] = "详情核实跳过：未配置闲鱼登录 Cookie"
                     return result
                 ctx = CrawlContext(
                     monitor=dict(monitor),
-                    run_id=0,
+                    run_id=verify_run_id,
                     settings=settings,
                     cookie=cookie,
                     tick=self._tick,
-                    log=lambda level, msg, mid=monitor_id: self._log(None, mid, level, msg),
-                    before_request=lambda mid=monitor_id: self._before_network_request(settings, 0, mid),
+                    log=lambda level, msg, mid=monitor_id: self._verify_log(verify_run_id, mid, level, msg),
+                    before_request=lambda mid=monitor_id: self._before_network_request(
+                        settings,
+                        verify_run_id,
+                        mid,
+                        log_fn=lambda level, msg, mid=mid: self._verify_log(verify_run_id, mid, level, msg),
+                    ),
                     sleep=self._sleep,
                 )
                 queue_remaining = len(self._detail_verify_queue()) + len(batch) - index - 1
                 self._log(
-                    None,
+                    verify_run_id,
                     monitor_id,
                     "info",
                     f"详情核实商品 {item_id}（第 {index + 1}/{len(batch)} 条，队列剩余 {queue_remaining} 条）",
@@ -1427,7 +1529,7 @@ class CrawlerEngine:
                         f"详情核实商品 {item_id} 时触发平台安全校验：{exc.reason}；已停止并冷却至 {to_iso(cooldown_until)}"
                     )
                     self._log(
-                        None,
+                        verify_run_id,
                         monitor_id,
                         "warn",
                         f"{result['message']}；自动详情核实暂停 {DETAIL_VERIFY_PAUSE_HOURS} 小时，"
@@ -1438,7 +1540,7 @@ class CrawlerEngine:
                     self._requeue_detail_entries(batch[index:])
                     result["status"] = "partial"
                     result["message"] = str(exc)
-                    self._log(None, monitor_id, "warn", f"低频详情核实中断：{exc}")
+                    self._verify_log(verify_run_id, monitor_id, "warn", f"低频详情核实中断：{exc}")
                     return result
                 except asyncio.CancelledError:
                     self._requeue_detail_entries(batch[index:])
@@ -1448,13 +1550,13 @@ class CrawlerEngine:
                     self._requeue_detail_entries(batch[index:])
                     result["status"] = "partial"
                     result["message"] = f"详情核实中断：{exc}"
-                    self._log(None, monitor_id, "warn", f"核实商品 {item_id} 详情状态失败：{exc}；稍后重试")
+                    self._verify_log(verify_run_id, monitor_id, "warn", f"核实商品 {item_id} 详情状态失败：{exc}；稍后重试")
                     return result
                 except Exception as exc:
                     logger.exception("unexpected detail status error")
                     self._requeue_detail_entries([entry])
                     self._log(
-                        None,
+                        verify_run_id,
                         monitor_id,
                         "warn",
                         f"核实商品 {item_id} 详情状态出现异常：{type(exc).__name__}: {exc}；稍后重试",
@@ -1463,7 +1565,7 @@ class CrawlerEngine:
                 if status == "online":
                     result["online"] += 1
                     self._record_detail_verified(item_id, self.now())
-                    self._log(None, monitor_id, "info", f"商品 {item_id} 详情仍为在线，保留在售状态")
+                    self._verify_log(verify_run_id, monitor_id, "info", f"商品 {item_id} 详情仍为在线，保留在售状态")
                 elif status in ("sold", "delisted"):
                     self._record_detail_verified(item_id, self.now())
                     with self.db.session() as conn:
@@ -1473,17 +1575,23 @@ class CrawlerEngine:
                     if applied:
                         result[status] += 1
                         label = "成交" if status == "sold" else "已下架"
-                        self._log(None, monitor_id, "info", f"商品 {item_id} 核实为：{label}")
+                        self._verify_log(verify_run_id, monitor_id, "info", f"商品 {item_id} 核实为：{label}")
                 else:
-                    self._log(None, monitor_id, "warn", f"商品 {item_id} 返回未知状态：{status}")
+                    self._verify_log(verify_run_id, monitor_id, "warn", f"商品 {item_id} 返回未知状态：{status}")
             result["message"] = (
                 f"低频详情核实完成：核实 {result['checked']} 条，成交 {result['sold']}，下架 {result['delisted']}，"
                 f"仍在线 {result['online']}，队列剩余 {len(self._detail_verify_queue())} 条"
             )
-            self._log(None, None, "info", result["message"])
+            self._verify_log(verify_run_id, None, "info", result["message"])
             return result
+        except asyncio.CancelledError:
+            result["status"] = "failed"
+            result["message"] = "服务停止或任务被取消，本次核实中断"
+            self._verify_log(verify_run_id, None, "error", result["message"])
+            raise
         finally:
             self._current = None
+            self._finish_verify_run(verify_run_id, now, result)
             await self._apply_pending_source_resets()
 
     async def recheck_unverified(self, monitor_id: int, *, limit: int = 20) -> dict[str, Any]:
