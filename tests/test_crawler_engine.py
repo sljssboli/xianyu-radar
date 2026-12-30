@@ -8,7 +8,6 @@ import pytest
 
 from app import repository, seed
 from app.crawler import (
-    DETAIL_VERIFY_BATCH_SIZE,
     CrawlerBudgetExceeded,
     CrawlerBusy,
     CrawlerCooldown,
@@ -453,17 +452,18 @@ def test_detail_status_separates_sold_delisted_and_online(app_settings, db):
     assert record["details"]["detail_queued"] == 3
     assert record["details"]["applied"]["ended_items"] == 0
 
-    clock.advance(minutes=11)
-    first_pass = run(engine.scheduler_tick())
-    assert first_pass is not None and first_pass["status"] == "success"
-    assert second_source.status_calls == ["B", "C"]
-    assert first_pass["sold"] == 1 and first_pass["delisted"] == 1
+    clock.advance(minutes=9)
+    assert run(engine.scheduler_tick()) is None  # 巡检结束后 10~15 分钟内不发起核实
+    assert second_source.status_calls == []
 
-    clock.advance(minutes=61)
-    second_pass = run(engine.scheduler_tick())
-    assert second_pass is not None and second_pass["status"] == "success"
+    clock.advance(minutes=7)
+    batch = run(engine.scheduler_tick())
+    assert batch is not None and batch["status"] == "success"
     assert second_source.status_calls == ["B", "C", "D"]
-    assert second_pass["online"] == 1
+    assert batch["checked"] == 3
+    assert batch["sold"] == 1 and batch["delisted"] == 1 and batch["online"] == 1
+    assert engine.status()["detail_verify"]["queue"] == 0
+    assert run(engine.scheduler_tick()) is None
 
     with db.session() as conn:
         rows = {
@@ -503,7 +503,7 @@ def test_detail_challenge_stops_and_keeps_unchecked_listings_active(app_settings
     assert record["status"] == "success"
     assert second_source.status_calls == []
 
-    clock.advance(minutes=11)
+    clock.advance(minutes=16)
     blocked = run(engine.scheduler_tick())
     assert blocked is not None
     assert blocked["status"] == "blocked"
@@ -534,7 +534,7 @@ def test_detail_challenge_backs_off_item_and_pauses_next_run(app_settings, db):
     engine, _ = make_engine(db, app_settings, clock, challenge_source)
     assert run(engine.run_monitor(monitor["id"]))["status"] == "success"
 
-    clock.advance(minutes=11)
+    clock.advance(minutes=16)
     blocked = run(engine.scheduler_tick())
     assert blocked is not None and blocked["status"] == "blocked"
     assert challenge_source.status_calls == ["B"]
@@ -564,7 +564,7 @@ def test_detail_challenge_backs_off_item_and_pauses_next_run(app_settings, db):
     assert resume_source.status_calls == ["C"]
 
 
-def test_detail_verification_queue_is_rate_limited(app_settings, db):
+def test_detail_verify_runs_whole_queue_serially_with_short_spacing(app_settings, db):
     clock = FakeClock()
     monitor = create_fake_monitor(db, clock, interval_minutes=240)
     ids = [f"X{i}" for i in range(1, 9)]
@@ -577,28 +577,29 @@ def test_detail_verification_queue_is_rate_limited(app_settings, db):
     clock.advance(minutes=31)
     statuses = {item_id: "online" for item_id in ids[1:]}
     second_source = StatusSource([CrawlPage(items=[dto("X1", 500.0)], has_more=False)], statuses)
-    engine, _ = make_engine(db, app_settings, clock, second_source)
+    engine, sleeps = make_engine(
+        db, app_settings, clock, second_source, min_delay_seconds=3.0, max_delay_seconds=8.0
+    )
     record = run(engine.run_monitor(monitor["id"]))
     assert record["status"] == "success"
     assert record["details"]["detail_queued"] == 7
     assert second_source.status_calls == []
 
+    sleeps.clear()
+    clock.advance(minutes=16)
+    batch = run(engine.scheduler_tick())
+    assert batch is not None and batch["status"] == "success"
+    assert batch["checked"] == 7
+    assert second_source.status_calls == ids[1:]
+    # 整批一次跑完，严格串行，相邻两条之间按 3~8 秒随机停顿
+    assert len(sleeps) == 6 and all(3.0 <= s <= 8.0 for s in sleeps)
+    assert engine.status()["detail_verify"]["queue"] == 0
+
     clock.advance(minutes=11)
-    first = run(engine.scheduler_tick())
-    assert first is not None and first["checked"] == DETAIL_VERIFY_BATCH_SIZE
-    assert second_source.status_calls == ["X2", "X3"]
-
-    clock.advance(seconds=10)
     assert run(engine.scheduler_tick()) is None
-    assert len(second_source.status_calls) == DETAIL_VERIFY_BATCH_SIZE
-
-    clock.advance(minutes=61)
-    second = run(engine.scheduler_tick())
-    assert second is not None and second["checked"] == DETAIL_VERIFY_BATCH_SIZE
-    assert second_source.status_calls == ["X2", "X3", "X4", "X5"]
 
 
-def test_detail_verify_skips_stale_and_recently_verified_listings(app_settings, db):
+def test_detail_verify_directly_delists_stale_listings_without_detail_request(app_settings, db):
     clock = FakeClock()
     monitor = create_fake_monitor(db, clock, interval_minutes=600)
     first_source = ScriptedSource(
@@ -621,17 +622,117 @@ def test_detail_verify_skips_stale_and_recently_verified_listings(app_settings, 
     engine, _ = make_engine(db, app_settings, clock, second_source)
     record = run(engine.run_monitor(monitor["id"]))
     assert record["status"] == "success"
-    assert record["details"]["detail_queued"] == 1  # B 超过 1 天，跳过；只入队 C
+    # B 超过 1 天未再出现：不入队、不查详情，巡检时直接标下架；只入队 C
+    assert record["details"]["detail_queued"] == 1
+    assert record["details"]["applied"]["delisted_items"] == 1
 
-    clock.advance(minutes=11)
+    with db.session() as conn:
+        statuses = {
+            r["platform_item_id"]: r["status"]
+            for r in conn.execute("SELECT platform_item_id, status FROM listings WHERE monitor_id = ?", (monitor["id"],))
+        }
+        tx_kinds = {
+            r["platform_item_id"]: r["kind"]
+            for r in conn.execute(
+                "SELECT l.platform_item_id, t.kind FROM transactions t JOIN listings l ON l.id = t.listing_id "
+                "WHERE t.monitor_id = ?",
+                (monitor["id"],),
+            )
+        }
+    assert statuses == {"A": "active", "B": "delisted", "C": "active"}
+    assert tx_kinds == {"B": "delisted"}
+
+    clock.advance(minutes=16)
     verified = run(engine.scheduler_tick())
     assert verified is not None and verified["status"] == "success"
-    assert second_source.status_calls == ["C"]
+    assert second_source.status_calls == ["C"]  # 旧链接 B 未被请求详情
 
     clock.advance(minutes=1)
     again = run(engine.run_monitor(monitor["id"]))
     assert again["status"] == "success"
-    assert again["details"]["detail_queued"] == 0  # B 仍跳过，C 处于 24 小时复检冷却
+    assert again["details"]["detail_queued"] == 0  # C 处于 24 小时复检冷却，B 已是下架状态
+
+
+def test_detail_verify_directly_delists_queue_entry_that_became_stale(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock, interval_minutes=600)
+    first_source = ScriptedSource(
+        [CrawlPage(items=[dto("A", 500.0), dto("B", 600.0)], has_more=False)]
+    )
+    engine, _ = make_engine(db, app_settings, clock, first_source)
+    assert run(engine.run_monitor(monitor["id"]))["status"] == "success"
+
+    clock.advance(minutes=31)
+    source = StatusSource([CrawlPage(items=[dto("A", 500.0)], has_more=False)], {"B": "online"})
+    engine, _ = make_engine(db, app_settings, clock, source)
+    record = run(engine.run_monitor(monitor["id"]))
+    assert record["details"]["detail_queued"] == 1
+
+    # 队列等待期间 B 已超过 24 小时未在搜索中出现：核实阶段直接标下架，不再请求详情
+    stale_iso = (clock.now - timedelta(hours=25)).isoformat(timespec="seconds")
+    with db.session() as conn:
+        conn.execute(
+            "UPDATE listings SET last_seen_at = ? WHERE monitor_id = ? AND platform_item_id = 'B'",
+            (stale_iso, monitor["id"]),
+        )
+
+    clock.advance(minutes=16)
+    batch = run(engine.scheduler_tick())
+    assert batch is not None and batch["status"] == "success"
+    assert batch["checked"] == 0
+    assert batch["delisted"] == 1
+    assert source.status_calls == []
+
+    with db.session() as conn:
+        listing = conn.execute(
+            "SELECT id, status FROM listings WHERE monitor_id = ? AND platform_item_id = 'B'",
+            (monitor["id"],),
+        ).fetchone()
+        tx = conn.execute(
+            "SELECT kind FROM transactions WHERE monitor_id = ? AND listing_id = ?",
+            (monitor["id"], listing["id"]),
+        ).fetchone()
+    assert listing["status"] == "delisted"
+    assert tx["kind"] == "delisted"
+
+
+def test_detail_verify_and_crawl_are_spaced_by_random_gap(app_settings, db):
+    clock = FakeClock()
+    monitor = create_fake_monitor(db, clock, interval_minutes=60)
+    first_source = ScriptedSource(
+        [CrawlPage(items=[dto("A", 500.0), dto("B", 600.0)], has_more=False)]
+    )
+    engine, _ = make_engine(db, app_settings, clock, first_source)
+    assert run(engine.run_monitor(monitor["id"]))["status"] == "success"
+
+    clock.advance(minutes=31)
+    source = StatusSource([CrawlPage(items=[dto("A", 500.0)], has_more=False)], {"B": "online"})
+    engine, _ = make_engine(db, app_settings, clock, source)
+    assert run(engine.run_monitor(monitor["id"]))["status"] == "success"
+    assert source.status_calls == []
+
+    # 巡检刚结束 9 分钟内不发起核实
+    clock.advance(minutes=9)
+    assert run(engine.scheduler_tick()) is None
+    assert source.status_calls == []
+
+    # 10~15 分钟间隙结束后才开始核实
+    clock.advance(minutes=6)
+    batch = run(engine.scheduler_tick())
+    assert batch is not None and batch["status"] == "success"
+    assert source.status_calls == ["B"]
+
+    # 核实结束后 10~15 分钟内，即使监控项已到期，也不立即发起巡检
+    with db.session() as conn:
+        conn.execute(
+            "UPDATE monitors SET next_crawl_at = ? WHERE id = ?",
+            (clock.now.isoformat(timespec="seconds"), monitor["id"]),
+        )
+    clock.advance(minutes=9)
+    assert run(engine.scheduler_tick()) is None
+    clock.advance(minutes=6)
+    crawl = run(engine.scheduler_tick())
+    assert crawl is not None and crawl["status"] == "success"
 
 
 def test_reset_source_session_during_run_is_deferred(app_settings, db):

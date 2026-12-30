@@ -515,8 +515,9 @@
         var dv = status.detail_verify || {};
         return '队列 ' + fmtInt(dv.queue || 0) + ' 条'
           + (dv.paused_until ? ' · 暂停至 ' + fmtTime(dv.paused_until) : '')
-          + ' · 每 ' + fmtInt(dv.interval_minutes || 60) + ' 分钟最多 ' + fmtInt(dv.batch_size || 2) + ' 条'
-          + ' · ' + (dv.max_age_hours ? '仅核实 ' + fmtInt(dv.max_age_hours) + ' 小时内出现过的挂牌' : '不限制挂牌间隔');
+          + ' · 每 ' + fmtInt(dv.interval_minutes || 10) + ' 分钟一批'
+          + (dv.batch_size ? '（最多 ' + fmtInt(dv.batch_size) + ' 条）' : '（不限条数）')
+          + ' · ' + (dv.max_age_hours ? '超过 ' + fmtInt(dv.max_age_hours) + ' 小时未再出现的挂牌直接标下架' : '不限制挂牌间隔');
       })()],
       ['今日请求预算', fmtInt(b.used) + ' / ' + (b.limit ? fmtInt(b.limit) : '不限') + (b.limit ? '（剩余 ' + fmtInt(b.remaining) + ' 次，仅统计闲鱼请求）' : '')],
       ['下次计划巡检', status.next_crawl_at ? fmtTime(status.next_crawl_at) + '（' + timeAgo(status.next_crawl_at) + '）' : '暂无（没有启用的监控项）'],
@@ -580,7 +581,7 @@
         num('set-cooldown', 'block_cooldown_minutes', '分钟', '1', 5, 1440, '遇到登录/滑块/RGV587 等校验后停止访问闲鱼的冷却时长，期间不会重试。') +
         num('set-budget', 'daily_request_limit', '次/日', '1', 0, 5000, '每日闲鱼请求总预算（含首页预热与搜索请求）；0 表示不限。建议 50~300。') +
         num('set-pages-cap', 'max_pages_cap', '页', '1', 1, 5, '单个监控项最多抓取页数的硬上限，每个监控项自身也可单独设置（1~3 页）。') +
-        num('set-detail-max-age', 'detail_verify_max_age_hours', '小时', '1', 0, 720, '仅对最后一次出现在搜索结果中不超过该小时数的挂牌做自动详情核实；更早的旧链接不再核查，越旧的商品详情越容易触发风控（0 表示不限制，建议 24）。') +
+        num('set-detail-max-age', 'detail_verify_max_age_hours', '小时', '1', 0, 720, '最后一次出现在搜索结果中超过该小时数的消失挂牌不再查商品详情，直接标记为已下架（0 表示不限制，即所有消失挂牌都去核实详情，建议 24）。') +
         '<div class="field"><label for="set-start">活跃时段开始</label><input class="input" id="set-start" type="time" value="' + esc(c.active_start || '07:30') + '"><span class="hint">夜间休眠期间调度器不会发起巡检。</span></div>' +
         '<div class="field"><label for="set-end">活跃时段结束</label><input class="input" id="set-end" type="time" value="' + esc(c.active_end || '23:30') + '"><span class="hint">支持跨午夜时段，例如 22:00 ~ 06:00。</span></div>' +
         '<div class="field full"><label for="set-user-agent-preset">User-Agent（浏览器标识）</label>' +

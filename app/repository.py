@@ -857,6 +857,7 @@ def apply_crawl_results(
     estimated: bool,
     price_window: tuple[str, float] | None = None,
     end_statuses: dict[str, str] | None = None,
+    expired_delist_ids: set[str] | None = None,
 ) -> dict[str, int]:
     monitor_id = int(monitor["id"])
     iso = to_iso(now)
@@ -1010,7 +1011,10 @@ def apply_crawl_results(
             price = float(row["price"])
             if not complete and not _in_finished_price_window(price, price_window):
                 continue
-            if end_statuses is not None:
+            if expired_delist_ids and item_id in expired_delist_ids:
+                # 超过核实时限未再出现的旧挂牌：不再请求详情，直接按已下架结束
+                end_status = "delisted"
+            elif end_statuses is not None:
                 end_status = end_statuses.get(item_id)
                 if end_status not in ("sold", "delisted"):
                     continue

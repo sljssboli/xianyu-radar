@@ -41,21 +41,22 @@ LEVEL_MAP = {
     "error": logging.ERROR,
 }
 
-# 低频详情核实：与搜索巡检解耦，后台分批、拉长间隔地核实消失挂牌
-DETAIL_VERIFY_INTERVAL_MINUTES = 60
-DETAIL_VERIFY_AFTER_CRAWL_MINUTES = 10
-DETAIL_VERIFY_BATCH_SIZE = 2
-DETAIL_VERIFY_SPACING_MIN_SECONDS = 15.0
-DETAIL_VERIFY_SPACING_MAX_SECONDS = 30.0
+# 详情核实：与搜索巡检解耦为独立任务，串行逐条核实消失挂牌，两类任务之间留出随机间隙
+DETAIL_VERIFY_INTERVAL_MINUTES = 10
+DETAIL_VERIFY_BATCH_SIZE = 0  # 0 表示每批不限条数，直到核实完队列或遇到风控/预算上限
 DETAIL_VERIFY_PAUSE_HOURS = 6
 DETAIL_ITEM_BACKOFF_HOURS = 24
 DETAIL_ITEM_RECHECK_HOURS = 24
 DETAIL_VERIFY_MAX_MISSING_HOURS = 24
+TASK_GAP_MIN_MINUTES = 10
+TASK_GAP_MAX_MINUTES = 15
 DETAIL_PAUSE_KEY = "detail_verify_pause_until"
 DETAIL_ITEM_BACKOFF_KEY = "detail_item_backoff"
 DETAIL_ITEM_VERIFIED_KEY = "detail_item_verified_at"
 DETAIL_VERIFY_QUEUE_KEY = "detail_verify_queue"
 DETAIL_VERIFY_LAST_AT_KEY = "detail_verify_last_at"
+DETAIL_VERIFY_NOT_BEFORE_KEY = "detail_verify_not_before"
+CRAWL_NOT_BEFORE_KEY = "crawl_not_before"
 
 
 class CrawlerError(Exception):
@@ -325,6 +326,11 @@ class CrawlerEngine:
         if not due:
             return await self._maybe_run_detail_verify(settings, now)
 
+        # 详情核实刚结束的一段时间内不发起巡检，两类网络任务错开执行
+        crawl_not_before = self._crawl_not_before()
+        if crawl_not_before is not None and now < crawl_not_before:
+            return None
+
         budget_remaining = self._budget_remaining(now, settings)
         candidate: dict[str, Any] | None = None
         for monitor in due:
@@ -480,6 +486,40 @@ class CrawlerEngine:
         except Exception:
             return None
 
+    def _task_gap(self) -> timedelta:
+        return timedelta(minutes=self.rng.uniform(TASK_GAP_MIN_MINUTES, TASK_GAP_MAX_MINUTES))
+
+    def _crawl_not_before(self) -> datetime | None:
+        raw = self.db.get_runtime_state(CRAWL_NOT_BEFORE_KEY)
+        if not raw:
+            return None
+        try:
+            return parse_dt(str(raw))
+        except Exception:
+            return None
+
+    def _detail_verify_not_before(self) -> datetime | None:
+        raw = self.db.get_runtime_state(DETAIL_VERIFY_NOT_BEFORE_KEY)
+        if raw:
+            try:
+                return parse_dt(str(raw))
+            except Exception:
+                pass
+        # 兼容旧数据：没有记录过间隙时，以最近一次巡检结束时间 + 最小间隙兜底
+        with self.db.session() as conn:
+            recent_runs = repository.get_runs(conn, 5)
+        for recent in recent_runs:
+            if recent.get("status") == "skipped":
+                continue
+            finished_raw = recent.get("finished_at") or recent.get("started_at")
+            if finished_raw:
+                try:
+                    return parse_dt(str(finished_raw)) + timedelta(minutes=TASK_GAP_MIN_MINUTES)
+                except Exception:
+                    pass
+            break
+        return None
+
     def _detail_verify_queue(self) -> list[dict[str, Any]]:
         raw = self.db.get_runtime_state(DETAIL_VERIFY_QUEUE_KEY, [])
         if not isinstance(raw, list):
@@ -526,34 +566,53 @@ class CrawlerEngine:
         seen_ids: set[str],
         now: datetime,
         max_age_hours: float,
-    ) -> int:
+    ) -> tuple[int, set[str]]:
+        """返回 (新增入队的条数, 超龄直接标下架的 item_id 集合)。"""
         backoff = self._detail_item_backoff(now)
         recent_verified = self._detail_recently_verified(now)
         cutoff = now - timedelta(hours=max_age_hours) if max_age_hours > 0 else None
+
+        def is_stale(candidate: dict[str, Any]) -> bool:
+            if cutoff is None:
+                return False
+            last_seen_raw = candidate.get("last_seen_at")
+            if not last_seen_raw:
+                return False
+            try:
+                return parse_dt(str(last_seen_raw)) < cutoff
+            except Exception:
+                return False
+
+        # 超过阈值（默认 1 天）的旧链接不具备核实价值：不再请求详情，直接标记为已下架
+        stale_ids = {
+            str(candidate["platform_item_id"])
+            for candidate in candidates
+            if str(candidate["platform_item_id"]) not in seen_ids and is_stale(candidate)
+        }
         queue = [
             entry
             for entry in self._detail_verify_queue()
-            if str(entry.get("item_id")) not in seen_ids and str(entry.get("item_id")) not in backoff
+            if str(entry.get("item_id")) not in seen_ids
+            and str(entry.get("item_id")) not in backoff
+            and str(entry.get("item_id")) not in stale_ids
         ]
         known = {str(entry.get("item_id")) for entry in queue}
         added = 0
         for candidate in candidates:
             item_id = str(candidate["platform_item_id"])
-            if item_id in seen_ids or item_id in known or item_id in backoff or item_id in recent_verified:
+            if (
+                item_id in seen_ids
+                or item_id in stale_ids
+                or item_id in known
+                or item_id in backoff
+                or item_id in recent_verified
+            ):
                 continue
-            last_seen_raw = candidate.get("last_seen_at")
-            if cutoff is not None and last_seen_raw:
-                try:
-                    if parse_dt(str(last_seen_raw)) < cutoff:
-                        # 超过阈值（默认 1 天）的旧链接不自动查详情：越旧的商品详情越容易触发平台风控
-                        continue
-                except Exception:
-                    pass
             queue.append({"monitor_id": int(monitor_id), "item_id": item_id, "queued_at": to_iso(now)})
             known.add(item_id)
             added += 1
         self._save_detail_verify_queue(queue)
-        return added
+        return added, stale_ids
 
     def _requeue_detail_entries(self, entries: list[dict[str, Any]]) -> None:
         if not entries:
@@ -969,6 +1028,7 @@ class CrawlerEngine:
             detail_checked = 0
             detail_statuses: dict[str, str] | None = None
             detail_queued = 0
+            detail_stale_ids: set[str] = set()
             if (
                 error_kind is None
                 and items_list
@@ -986,18 +1046,33 @@ class CrawlerEngine:
                         price_window=price_window,
                     )
                 if candidates:
-                    detail_queued = self._enqueue_detail_candidates(
+                    detail_queued, detail_stale_ids = self._enqueue_detail_candidates(
                         monitor_id,
                         candidates,
                         seen_ids,
                         finished_at,
                         self._detail_max_age_hours(settings),
                     )
-                    if detail_queued:
+                    batch_text = (
+                        f"每批最多 {DETAIL_VERIFY_BATCH_SIZE} 条"
+                        if DETAIL_VERIFY_BATCH_SIZE > 0
+                        else "每批不限条数"
+                    )
+                    queue_text = (
+                        f"新增 {detail_queued} 条进入详情核实队列（每 {DETAIL_VERIFY_INTERVAL_MINUTES} 分钟一批，{batch_text}）"
+                        if detail_queued
+                        else ""
+                    )
+                    stale_text = (
+                        f"{len(detail_stale_ids)} 条超过 {self._detail_max_age_hours(settings):g} 小时未再出现，直接标记为已下架"
+                        if detail_stale_ids
+                        else ""
+                    )
+                    detail_text = "；".join(part for part in (queue_text, stale_text) if part)
+                    if detail_text:
                         ctx.log(
                             "info",
-                            f"搜索中消失的 {len(candidates)} 条挂牌中新增 {detail_queued} 条进入低频详情核实队列"
-                            f"（每 {DETAIL_VERIFY_INTERVAL_MINUTES} 分钟最多核实 {DETAIL_VERIFY_BATCH_SIZE} 条，本轮不请求详情接口）",
+                            f"搜索中消失的 {len(candidates)} 条挂牌中：{detail_text}（本轮不请求详情接口）",
                         )
 
             if error_kind is None:
@@ -1040,6 +1115,7 @@ class CrawlerEngine:
                         estimated=not source.requires_network,
                         price_window=price_window,
                         end_statuses=detail_statuses,
+                        expired_delist_ids=detail_stale_ids,
                     )
                     snapshot = repository.create_snapshot(
                         conn,
@@ -1147,6 +1223,11 @@ class CrawlerEngine:
                 lo = float(settings.get("min_delay_seconds") or 3.0)
                 hi = max(lo, float(settings.get("max_delay_seconds") or lo))
                 self._next_allowed_at = add_seconds(finished_at, self.rng.uniform(lo, hi))
+                # 详情核实与搜索巡检错开：本次巡检结束后 10~15 分钟内不发起详情核实
+                self.db.set_runtime_state(
+                    DETAIL_VERIFY_NOT_BEFORE_KEY,
+                    to_iso(finished_at + self._task_gap()),
+                )
 
             with self.db.session() as conn:
                 run = repository.get_run(conn, run_id)
@@ -1171,19 +1252,9 @@ class CrawlerEngine:
         last = self._detail_verify_last_at()
         if last is not None and last + timedelta(minutes=DETAIL_VERIFY_INTERVAL_MINUTES) > now:
             return None
-        with self.db.session() as conn:
-            recent_runs = repository.get_runs(conn, 5)
-        for recent in recent_runs:
-            if recent.get("status") == "skipped":
-                continue
-            finished_raw = recent.get("finished_at") or recent.get("started_at")
-            if finished_raw:
-                try:
-                    if parse_dt(str(finished_raw)) + timedelta(minutes=DETAIL_VERIFY_AFTER_CRAWL_MINUTES) > now:
-                        return None
-                except Exception:
-                    pass
-            break
+        not_before = self._detail_verify_not_before()
+        if not_before is not None and now < not_before:
+            return None
         limit = self._budget_limit(settings)
         if limit > 0 and self._budget_used(now) >= limit:
             return None
@@ -1193,14 +1264,19 @@ class CrawlerEngine:
             lo = float(settings.get("min_delay_seconds") or 3.0)
             hi = max(lo, float(settings.get("max_delay_seconds") or lo))
             self._next_allowed_at = add_seconds(self.now(), self.rng.uniform(lo, hi))
+            self.db.set_runtime_state(CRAWL_NOT_BEFORE_KEY, to_iso(self.now() + self._task_gap()))
         return result
 
     async def _detail_verify_locked(self, settings: dict[str, Any], now: datetime) -> dict[str, Any] | None:
         queue = self._detail_verify_queue()
         if not queue:
             return None
-        batch = queue[:DETAIL_VERIFY_BATCH_SIZE]
-        self._save_detail_verify_queue(queue[DETAIL_VERIFY_BATCH_SIZE:])
+        if DETAIL_VERIFY_BATCH_SIZE > 0:
+            batch = queue[:DETAIL_VERIFY_BATCH_SIZE]
+            self._save_detail_verify_queue(queue[DETAIL_VERIFY_BATCH_SIZE:])
+        else:
+            batch = queue
+            self._save_detail_verify_queue([])
         self.db.set_runtime_state(DETAIL_VERIFY_LAST_AT_KEY, to_iso(now))
         self._current = {"task": "verify", "started_at": to_iso(now), "total": len(queue), "checked": 0}
         result: dict[str, Any] = {
@@ -1217,12 +1293,7 @@ class CrawlerEngine:
                 if not item_id:
                     continue
                 if index > 0:
-                    await self._sleep(
-                        self.rng.uniform(
-                            DETAIL_VERIFY_SPACING_MIN_SECONDS,
-                            DETAIL_VERIFY_SPACING_MAX_SECONDS,
-                        )
-                    )
+                    await self._sleep(self._detail_delay_seconds(settings))
                 with self.db.session() as conn:
                     monitor = repository.get_monitor(conn, monitor_id)
                     listing = conn.execute(
@@ -1231,22 +1302,31 @@ class CrawlerEngine:
                     ).fetchone()
                 if monitor is None or listing is None or listing["status"] != "active":
                     continue
-                if item_id in self._detail_item_backoff(now):
-                    continue
                 max_age_hours = self._detail_max_age_hours(settings)
                 stale_cutoff = now - timedelta(hours=max_age_hours) if max_age_hours > 0 else None
                 if stale_cutoff is not None and listing["last_seen_at"]:
+                    stale = False
                     try:
-                        if parse_dt(str(listing["last_seen_at"])) < stale_cutoff:
-                            self._log(
-                                None,
-                                monitor_id,
-                                "info",
-                                f"商品 {item_id} 上次在搜索中出现超过 {max_age_hours:g} 小时，跳过自动详情核实（旧链接易触发风控）",
-                            )
-                            continue
+                        stale = parse_dt(str(listing["last_seen_at"])) < stale_cutoff
                     except Exception:
                         pass
+                    if stale:
+                        # 超过核实时限的旧链接不具备核实价值：不请求详情，直接标记为已下架
+                        with self.db.session() as conn:
+                            applied = repository.apply_detail_verification(
+                                conn, int(listing["id"]), "delisted", self.now()
+                            )
+                        if applied:
+                            result["delisted"] += 1
+                        self._log(
+                            None,
+                            monitor_id,
+                            "info",
+                            f"商品 {item_id} 上次在搜索中出现超过 {max_age_hours:g} 小时，不再请求详情核实，直接标记为已下架",
+                        )
+                        continue
+                if item_id in self._detail_item_backoff(now):
+                    continue
                 source = self.sources.get(monitor.get("source") or "")
                 if source is None or not hasattr(source, "fetch_item_status"):
                     continue
@@ -1266,11 +1346,12 @@ class CrawlerEngine:
                     before_request=lambda mid=monitor_id: self._before_network_request(settings, 0, mid),
                     sleep=self._sleep,
                 )
+                queue_remaining = len(self._detail_verify_queue()) + len(batch) - index - 1
                 self._log(
                     None,
                     monitor_id,
                     "info",
-                    f"低频详情核实商品 {item_id}（队列剩余 {len(self._detail_verify_queue())} 条）",
+                    f"详情核实商品 {item_id}（第 {index + 1}/{len(batch)} 条，队列剩余 {queue_remaining} 条）",
                 )
                 result["checked"] += 1
                 self._current["checked"] = result["checked"]
@@ -1306,9 +1387,12 @@ class CrawlerEngine:
                     self._requeue_detail_entries(batch[index:])
                     raise
                 except SourceError as exc:
-                    self._requeue_detail_entries([entry])
+                    # 批量不设上限时，单个传输类错误多半意味着网络不可用：停止本批，避免逐条空耗预算
+                    self._requeue_detail_entries(batch[index:])
+                    result["status"] = "partial"
+                    result["message"] = f"详情核实中断：{exc}"
                     self._log(None, monitor_id, "warn", f"核实商品 {item_id} 详情状态失败：{exc}；稍后重试")
-                    continue
+                    return result
                 except Exception as exc:
                     logger.exception("unexpected detail status error")
                     self._requeue_detail_entries([entry])
