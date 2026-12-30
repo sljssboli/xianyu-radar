@@ -993,6 +993,38 @@ def test_filter_listings_applies_keyword_and_price_rules():
     assert len(kept2) == 3 and dropped2 == 2
 
 
+def test_filter_listings_excludes_items_published_too_long_ago():
+    from app.crawler import filter_listings
+
+    now = datetime(2026, 12, 30, 12, 0, 0).astimezone()
+    recent = (now - timedelta(days=5)).isoformat(timespec="seconds")
+    old = (now - timedelta(days=400)).isoformat(timespec="seconds")
+    items = [
+        ListingDTO("1", "RTX 5060 8G 显卡 全新", 2200.0, published_at=recent),
+        ListingDTO("2", "RTX 5060 8G 显卡 一年前发布", 2100.0, published_at=old),
+        ListingDTO("3", "RTX 5060 8G 显卡 无发布时间", 2000.0),
+    ]
+    kept, dropped = filter_listings(items, {"max_publish_age_days": 30}, now)
+    assert [item.platform_item_id for item in kept] == ["1", "3"]
+    assert dropped == 1
+    kept2, dropped2 = filter_listings(items, {"max_publish_age_days": 0}, now)
+    assert len(kept2) == 3 and dropped2 == 0
+
+
+def test_filter_listings_excludes_blocked_sellers():
+    from app.crawler import filter_listings
+
+    items = [
+        ListingDTO("1", "RTX 5060 8G 显卡 全新", 2200.0, seller_name="安家顾问_姜姐"),
+        ListingDTO("2", "RTX 5060 8G 显卡 全新", 2300.0, seller_name="正常卖家"),
+        ListingDTO("3", "RTX 5060 8G 显卡 全新", 2000.0, seller_name="", seller_id="seller-9"),
+    ]
+    kept, dropped = filter_listings(items, {"exclude_sellers": [" 安家顾问_姜姐 ", "SELLER-9"]})
+    assert [item.platform_item_id for item in kept] == ["2"]
+    assert dropped == 2
+    assert filter_listings(items, {"exclude_sellers": []}) == (items, 0)
+
+
 def test_filter_edits_during_run_apply_latest_rules_and_prune_old_listings(app_settings, db):
     clock = FakeClock()
     monitor = create_fake_monitor(db, clock, max_pages=2)

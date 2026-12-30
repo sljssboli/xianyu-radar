@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 
 from app.timeutil import local_now, to_iso
@@ -31,6 +33,8 @@ def test_static_site_and_health(client):
         res = client.get(path)
         assert res.status_code == 200, path
         assert expected in res.text, path
+        if path.startswith("/static/"):
+            assert res.headers.get("cache-control") == "no-cache", path
 
     assert client.get("/static/icons/icon-192.png").headers["content-type"] == "image/png"
     assert client.get("/static/icons/favicon.svg").status_code == 200
@@ -411,6 +415,112 @@ def test_filter_update_immediately_prunes_excluded_active_listings(client, db):
     listing_res = client.get(f"/api/monitors/{monitor_id}/listings?status=active").json()
     assert [item["platform_item_id"] for item in listing_res["items"]] == ["B2"]
     assert client.get(f"/api/monitors/{monitor_id}/transactions").json()["items"] == []
+
+
+def test_block_seller_adds_filter_and_prunes_listings(client, db):
+    from app import repository
+    from app.sources.base import ListingDTO
+    from app.timeutil import local_now
+
+    r = client.post(
+        "/api/monitors",
+        json={
+            "name": "屏蔽卖家测试",
+            "keyword": "RTX 5060 8G 显卡",
+            "source": "xianyu",
+            "run_now": False,
+            "filters": {"exclude_sellers": "卖家甲，卖家乙"},
+        },
+    )
+    assert r.status_code == 201, r.text
+    created = r.json()
+    assert created["filters"]["exclude_sellers"] == ["卖家甲", "卖家乙"]
+    monitor_id = created["id"]
+    with db.session() as conn:
+        monitor = repository.get_monitor(conn, monitor_id)
+        repository.apply_crawl_results(
+            conn,
+            monitor,
+            [
+                ListingDTO("S1", "RTX 5060 8G 显卡 全新", 2200.0, seller_name="安家顾问_姜姐"),
+                ListingDTO("S2", "RTX 5060 8G 显卡 全新", 2200.0, seller_name="安家顾问_姜姐"),
+                ListingDTO("S3", "RTX 5060 8G 显卡 全新", 2300.0, seller_name="正常卖家"),
+            ],
+            complete=True,
+            now=local_now(),
+            estimated=False,
+        )
+    active = client.get(f"/api/monitors/{monitor_id}/listings?status=active").json()
+    target = next(item for item in active["items"] if item["seller_name"] == "安家顾问_姜姐")
+
+    r = client.post(f"/api/listings/{target['id']}/block-seller")
+    assert r.status_code == 200, r.text
+    detail = r.json()
+    assert detail["blocked_seller"] == "安家顾问_姜姐"
+    assert detail["filtered_pruned"] == 2
+    assert detail["filters"]["exclude_sellers"] == ["卖家甲", "卖家乙", "安家顾问_姜姐"]
+    assert detail["counts"]["active"] == 1
+    remaining = client.get(f"/api/monitors/{monitor_id}/listings?status=active").json()
+    assert [item["platform_item_id"] for item in remaining["items"]] == ["S3"]
+    assert client.post("/api/listings/999999/block-seller").status_code == 404
+
+
+def test_publish_age_filter_rejects_old_listings(client, db):
+    from app import repository
+    from app.sources.base import ListingDTO
+
+    r = client.post(
+        "/api/monitors",
+        json={
+            "name": "发布天数过滤",
+            "keyword": "RTX 5060 8G 显卡",
+            "source": "xianyu",
+            "run_now": False,
+            "filters": {"max_publish_age_days": 30},
+        },
+    )
+    assert r.status_code == 201, r.text
+    created = r.json()
+    assert created["filters"]["max_publish_age_days"] == 30.0
+    monitor_id = created["id"]
+    now = local_now()
+    old_published = to_iso(now - timedelta(days=400))
+    with db.session() as conn:
+        monitor = repository.get_monitor(conn, monitor_id)
+        repository.apply_crawl_results(
+            conn,
+            monitor,
+            [
+                ListingDTO("P1", "RTX 5060 8G 显卡 新链接", 2200.0, published_at=to_iso(now - timedelta(days=3))),
+                ListingDTO("P2", "RTX 5060 8G 显卡 一年前发布", 2100.0, published_at=old_published),
+            ],
+            complete=True,
+            now=now,
+            estimated=False,
+        )
+    items = client.get(f"/api/monitors/{monitor_id}/listings?status=active").json()["items"]
+    by_id = {item["platform_item_id"]: item for item in items}
+    assert set(by_id) == {"P1", "P2"}
+    assert by_id["P2"]["published_at"] == old_published
+
+    r = client.patch(f"/api/monitors/{monitor_id}", json={"filters": {"max_publish_age_days": 30}})
+    assert r.status_code == 200, r.text
+    assert r.json()["filtered_pruned"] == 1
+    items = client.get(f"/api/monitors/{monitor_id}/listings?status=active").json()["items"]
+    assert [item["platform_item_id"] for item in items] == ["P1"]
+
+
+def test_init_schema_adds_published_at_column_to_legacy_listings(tmp_path):
+    from app.db import Database
+
+    db = Database(tmp_path / "legacy.db")
+    db.init_schema()
+    with db.session() as conn:
+        conn.execute("ALTER TABLE listings DROP COLUMN published_at")
+    db.init_schema()
+    with db.session() as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(listings)")}
+    assert "published_at" in columns
 
 
 def test_create_monitor_without_run_and_xianyu_without_cookie(client):

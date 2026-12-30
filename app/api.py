@@ -77,12 +77,14 @@ def _clean_keywords(value: Any) -> list[str]:
 class FilterConfig(BaseModel):
     required_keywords: list[str] = Field(default_factory=list)
     exclude_keywords: list[str] = Field(default_factory=list)
+    exclude_sellers: list[str] = Field(default_factory=list)
     min_price: float | None = Field(default=None, ge=0, le=1_000_000)
     max_price: float | None = Field(default=None, ge=0, le=1_000_000)
+    max_publish_age_days: float | None = Field(default=None, ge=0, le=3650)
     xianyu_sort: str = ""
     xianyu_quick_filters: list[str] = Field(default_factory=list)
 
-    @field_validator("required_keywords", "exclude_keywords", mode="before")
+    @field_validator("required_keywords", "exclude_keywords", "exclude_sellers", mode="before")
     @classmethod
     def _normalize_keywords(cls, value: Any) -> list[str]:
         return _clean_keywords(value)
@@ -397,6 +399,15 @@ def _not_found_listing(listing_id: int) -> HTTPException:
     )
 
 
+class _NoCacheStaticFiles(StaticFiles):
+    """静态资源保留 ETag/Last-Modified 协商缓存，但强制每次回源校验，升级后不会继续用旧 JS。"""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
+
 # ------------------------------------------------------------------ factory
 def create_app(
     app_settings: AppSettings | None = None,
@@ -623,7 +634,7 @@ def create_app(
             if monitor is None:
                 raise _not_found_monitor(monitor_id)
             rows = conn.execute(
-                "SELECT id, title, price, first_seen_at FROM listings "
+                "SELECT id, title, price, first_seen_at, seller_name, seller_id, published_at FROM listings "
                 "WHERE monitor_id = ? AND status = 'active' ORDER BY first_seen_at DESC, id DESC",
                 (monitor_id,),
             ).fetchall()
@@ -633,7 +644,14 @@ def create_app(
                 detail={"code": "ai_no_listings", "message": "当前没有在售挂牌可供审查，请先执行一次巡检采集数据"},
             )
         all_listings = [
-            {"id": int(row["id"]), "title": str(row["title"] or ""), "price": float(row["price"])}
+            {
+                "id": int(row["id"]),
+                "title": str(row["title"] or ""),
+                "price": float(row["price"]),
+                "seller_name": str(row["seller_name"] or ""),
+                "seller_id": str(row["seller_id"] or ""),
+                "published_at": str(row["published_at"] or ""),
+            }
             for row in rows
         ]
         selected_ids: list[int] = []
@@ -822,6 +840,50 @@ def create_app(
             listing = repository.get_listing(conn, listing_id)
         assert listing is not None
         return listing
+
+    @app.post("/api/listings/{listing_id}/block-seller")
+    def block_listing_seller(listing_id: int, request: Request) -> dict[str, Any]:
+        database = _db(request)
+        crawler = _engine(request)
+        now = _now()
+        with database.session() as conn:
+            row = conn.execute(
+                "SELECT id, monitor_id, seller_name, seller_id FROM listings WHERE id = ?", (listing_id,)
+            ).fetchone()
+            if row is None:
+                raise _not_found_listing(listing_id)
+            seller = str(row["seller_name"] or "").strip() or str(row["seller_id"] or "").strip()
+            if not seller:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": "listing_seller_missing", "message": "该挂牌没有卖家信息，无法屏蔽卖家"},
+                )
+            monitor = repository.get_monitor(conn, int(row["monitor_id"]))
+            if monitor is None:
+                raise _not_found_monitor(int(row["monitor_id"]))
+            monitor_id = int(monitor["id"])
+            filters = dict(monitor.get("filters") or {})
+            sellers = [str(name).strip() for name in (filters.get("exclude_sellers") or []) if str(name).strip()]
+            if not any(name.lower() == seller.lower() for name in sellers):
+                sellers.append(seller)
+            filters["exclude_sellers"] = sellers
+            updated = repository.update_monitor(conn, monitor_id, {"filters": filters}, now)
+            pruned = 0
+            if updated is not None:
+                source_obj = crawler.sources.get(updated.get("source") or "")
+                if source_obj is not None and source_obj.requires_network:
+                    pruned = prune_filtered_listings(conn, monitor_id, updated.get("filters"))
+            detail = _monitor_detail(conn, monitor_id)
+        assert detail is not None
+        crawler.log(
+            "info",
+            f"屏蔽卖家「{seller}」（监控项「{detail['name']}」）"
+            + (f"，已清理 {pruned} 条在售挂牌" if pruned else ""),
+            monitor_id=monitor_id,
+        )
+        detail["blocked_seller"] = seller
+        detail["filtered_pruned"] = pruned
+        return detail
 
     @app.get("/api/favorites")
     def favorites(request: Request) -> dict[str, Any]:
@@ -1130,7 +1192,7 @@ def create_app(
     # ------------------------------------------------------------------- static
     static_dir: Path = settings.static_dir
     if static_dir.exists():
-        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+        app.mount("/static", _NoCacheStaticFiles(directory=str(static_dir)), name="static")
 
     @app.get("/", include_in_schema=False)
     def index() -> Any:

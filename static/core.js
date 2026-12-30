@@ -271,6 +271,9 @@
     excludeListing: function (id, excluded) {
       return request('POST', '/api/listings/' + encodeURIComponent(id) + '/exclude', { excluded: excluded !== false });
     },
+    blockSeller: function (id) {
+      return request('POST', '/api/listings/' + encodeURIComponent(id) + '/block-seller');
+    },
     favorites: function () { return request('GET', '/api/favorites'); },
     activity: function (params) { return request('GET', '/api/activity' + buildQuery(params)); },
     crawlerStatus: function () { return request('GET', '/api/crawler/status'); },

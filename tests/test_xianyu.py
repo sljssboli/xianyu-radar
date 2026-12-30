@@ -82,7 +82,13 @@ def _sample_result_list():
                                 "r2": {"tagList": [{"data": {"type": "text", "textContent": "12人想要"}}]},
                             },
                         },
-                        "clickParam": {"args": {"cCatId": "50023914"}},
+                        "clickParam": {
+                            "args": {
+                                "cCatId": "50023914",
+                                "publishTime": 1796270321000,
+                                "seller_id": "seller-hash-01",
+                            }
+                        },
                     }
                 }
             }
@@ -186,7 +192,12 @@ def test_parse_search_payload_extracts_items_and_pagination():
     assert first.location == "上海"
     assert first.condition == "99新"
     assert first.want_count == 12
+    assert first.seller_id == "seller-hash-01"
+    from datetime import datetime
+
+    assert first.published_at == datetime.fromtimestamp(1796270321).astimezone().isoformat(timespec="seconds")
     assert second.price == 329.0
+    assert second.published_at == ""
     assert second.item_url.endswith("categoryId=0")
 
     last_page = XianyuSource.parse_search_payload(_success_payload(), page=3)

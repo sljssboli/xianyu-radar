@@ -5,6 +5,7 @@ import json
 import random
 import re
 import time
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -601,6 +602,14 @@ class XianyuSource(BaseSource):
             seller_name = str(
                 ex.get("userNickName") or ex.get("sellerNick") or ex.get("userName") or ""
             ).strip()
+            seller_id = str(ex.get("userId") or ex.get("sellerId") or click_args.get("seller_id") or "").strip()
+            published_at = ""
+            raw_publish_ms = click_args.get("publishTime")
+            if raw_publish_ms is not None:
+                try:
+                    published_at = to_iso(datetime.fromtimestamp(float(raw_publish_ms) / 1000.0))
+                except (TypeError, ValueError, OverflowError, OSError):
+                    published_at = ""
             items.append(
                 ListingDTO(
                     platform_item_id=item_id,
@@ -610,10 +619,11 @@ class XianyuSource(BaseSource):
                     image_url=image_url,
                     item_url=ITEM_URL.format(item_id=quote(item_id), category_id=quote(category_id)),
                     seller_name=seller_name,
-                    seller_id=str(ex.get("userId") or ex.get("sellerId") or ""),
+                    seller_id=seller_id,
                     location=location,
                     condition=_detect_condition(combined),
                     want_count=want_count,
+                    published_at=published_at,
                 )
             )
         total: int | None = None

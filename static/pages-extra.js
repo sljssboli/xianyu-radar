@@ -42,6 +42,9 @@
           (isActive
             ? '<button type="button" class="icon-btn" data-action="exclude-listing" data-id="' + item.id + '" title="手动排除：从在售中移除并取消收藏，后续巡检不再加回" aria-label="排除该挂牌">' + icon('ban') + '</button>'
             : '') +
+          (isActive && !isDemo && item.seller_name
+            ? '<button type="button" class="icon-btn" data-action="block-seller" data-id="' + item.id + '" title="屏蔽卖家「' + esc(item.seller_name) + '」：加入本监控项的屏蔽名单，并清理该卖家的在售挂牌" aria-label="屏蔽卖家">' + icon('user-x') + '</button>'
+            : '') +
           '<button type="button" class="icon-btn star active" data-action="fav-listing" data-id="' + item.id + '" title="取消收藏商品" aria-label="取消收藏">' + icon('star') + '</button>' +
         '</div>' +
         '<div class="fav-prices">' +
@@ -111,6 +114,11 @@
           }
         }),
         'exclude-listing': Radar.listingExcludeAction({
+          onChange: function () {
+            if (ctx.alive()) Radar.refreshRoute({ scroll: false });
+          }
+        }),
+        'block-seller': Radar.listingBlockSellerAction({
           onChange: function () {
             if (ctx.alive()) Radar.refreshRoute({ scroll: false });
           }

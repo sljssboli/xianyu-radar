@@ -883,8 +883,8 @@ def apply_crawl_results(
                 INSERT INTO listings(
                     monitor_id, platform_item_id, title, price, original_price, image_url, item_url,
                     seller_name, seller_id, location, condition, want_count, status,
-                    first_seen_at, last_seen_at, price_changed_at, estimated
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                    first_seen_at, last_seen_at, published_at, price_changed_at, estimated
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
                 """,
                 (
                     monitor_id,
@@ -901,6 +901,7 @@ def apply_crawl_results(
                     int(dto.want_count or 0),
                     iso,
                     iso,
+                    dto.published_at or "",
                     iso,
                     1 if estimated else 0,
                 ),
@@ -921,7 +922,7 @@ def apply_crawl_results(
                 UPDATE listings SET status = 'active', ended_at = NULL, ended_price = NULL, estimated = ?,
                     title = ?, price = ?, original_price = ?, image_url = ?, item_url = ?, seller_name = ?,
                     seller_id = ?, location = ?, condition = ?, want_count = ?, first_seen_at = ?,
-                    last_seen_at = ?, price_changed_at = ?
+                    last_seen_at = ?, published_at = ?, price_changed_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -938,6 +939,7 @@ def apply_crawl_results(
                     int(dto.want_count or 0),
                     iso,
                     iso,
+                    dto.published_at or row["published_at"] or "",
                     iso,
                     listing_id,
                 ),
@@ -955,7 +957,7 @@ def apply_crawl_results(
                 """
                 UPDATE listings SET title = ?, price = ?, original_price = ?, image_url = ?, item_url = ?,
                     seller_name = ?, seller_id = ?, location = ?, condition = ?, want_count = ?,
-                    last_seen_at = ?, price_changed_at = ?
+                    last_seen_at = ?, published_at = ?, price_changed_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -970,6 +972,7 @@ def apply_crawl_results(
                     dto.condition or "",
                     int(dto.want_count or 0),
                     iso,
+                    dto.published_at or row["published_at"] or "",
                     iso,
                     listing_id,
                 ),
@@ -983,7 +986,7 @@ def apply_crawl_results(
             conn.execute(
                 """
                 UPDATE listings SET title = ?, image_url = ?, item_url = ?, seller_name = ?, seller_id = ?,
-                    location = ?, condition = ?, want_count = ?, last_seen_at = ?
+                    location = ?, condition = ?, want_count = ?, last_seen_at = ?, published_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -996,6 +999,7 @@ def apply_crawl_results(
                     dto.condition or row["condition"] or "",
                     int(dto.want_count or 0),
                     iso,
+                    dto.published_at or row["published_at"] or "",
                     listing_id,
                 ),
             )

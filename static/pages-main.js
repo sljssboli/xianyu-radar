@@ -804,6 +804,11 @@
           if (ctx.alive()) await Radar.refreshRoute({ scroll: false });
         }
       }),
+      'block-seller': Radar.listingBlockSellerAction({
+        onChange: async function () {
+          if (ctx.alive()) await Radar.refreshRoute({ scroll: false });
+        }
+      }),
       'restore-listing': Radar.listingExcludeAction({
         onChange: async function () {
           if (ctx.alive()) await Radar.refreshRoute({ scroll: false });

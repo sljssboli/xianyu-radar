@@ -122,13 +122,15 @@ def _filter_price(filters: dict[str, Any], key: str) -> float | None:
     return value if value >= 0 else None
 
 
-def filter_rejection_reason(dto: ListingDTO, filters: Any) -> str | None:
+def filter_rejection_reason(dto: ListingDTO, filters: Any, now: datetime | None = None) -> str | None:
     if not isinstance(filters, dict) or not filters:
         return None
     required = _clean_keyword_list(filters.get("required_keywords"))
     excluded = _clean_keyword_list(filters.get("exclude_keywords"))
+    blocked_sellers = _clean_keyword_list(filters.get("exclude_sellers"))
     min_price = _filter_price(filters, "min_price")
     max_price = _filter_price(filters, "max_price")
+    max_publish_age_days = _filter_price(filters, "max_publish_age_days")
     title = (dto.title or "").lower()
     if required and not any(keyword in title for keyword in required):
         return "标题不包含必含关键词"
@@ -136,6 +138,18 @@ def filter_rejection_reason(dto: ListingDTO, filters: Any) -> str | None:
         hits = [keyword for keyword in excluded if keyword in title]
         if hits:
             return f"标题含排除词「{hits[0]}」"
+    if blocked_sellers:
+        seller_keys = {(dto.seller_name or "").strip().lower(), (dto.seller_id or "").strip().lower()}
+        seller_keys.discard("")
+        if seller_keys & set(blocked_sellers):
+            return f"卖家「{dto.seller_name or dto.seller_id}」已屏蔽"
+    if max_publish_age_days is not None and max_publish_age_days > 0 and dto.published_at:
+        try:
+            age_days = ((now or local_now()) - parse_dt(dto.published_at)).total_seconds() / 86400.0
+        except Exception:
+            age_days = None
+        if age_days is not None and age_days > max_publish_age_days:
+            return f"发布于约 {age_days:.0f} 天前，超过「最大发布天数」{max_publish_age_days:g} 天"
     if min_price is not None and dto.price < min_price:
         return f"价格 ¥{dto.price:g} 低于筛选最低价 ¥{min_price:g}"
     if max_price is not None and dto.price > max_price:
@@ -143,26 +157,41 @@ def filter_rejection_reason(dto: ListingDTO, filters: Any) -> str | None:
     return None
 
 
-def filter_listings(items: list[ListingDTO], filters: Any) -> tuple[list[ListingDTO], int]:
+def filter_listings(items: list[ListingDTO], filters: Any, now: datetime | None = None) -> tuple[list[ListingDTO], int]:
     if not isinstance(filters, dict) or not filters:
         return items, 0
-    kept = [dto for dto in items if filter_rejection_reason(dto, filters) is None]
+    kept = [dto for dto in items if filter_rejection_reason(dto, filters, now) is None]
     return kept, len(items) - len(kept)
 
 
-def prune_filtered_listings(conn: sqlite3.Connection, monitor_id: int, filters: Any) -> int:
+def prune_filtered_listings(
+    conn: sqlite3.Connection,
+    monitor_id: int,
+    filters: Any,
+    now: datetime | None = None,
+) -> int:
     """删除在售但不符合当前本地筛选规则的旧挂牌，使新规则立即生效。"""
     if not isinstance(filters, dict) or not filters:
         return 0
     rows = conn.execute(
-        "SELECT id, title, price FROM listings WHERE monitor_id = ? AND status = 'active'",
+        "SELECT id, title, price, seller_name, seller_id, published_at FROM listings "
+        "WHERE monitor_id = ? AND status = 'active'",
         (monitor_id,),
     ).fetchall()
     rejected = [
         int(row["id"])
         for row in rows
         if filter_rejection_reason(
-            ListingDTO(str(row["id"]), row["title"] or "", float(row["price"])), filters
+            ListingDTO(
+                str(row["id"]),
+                row["title"] or "",
+                float(row["price"]),
+                seller_name=row["seller_name"] or "",
+                seller_id=row["seller_id"] or "",
+                published_at=row["published_at"] or "",
+            ),
+            filters,
+            now,
         )
     ]
     if not rejected:
@@ -198,6 +227,9 @@ def describe_filters(filters: Any) -> str:
         parts.append(f"最低价 ≥ ¥{min_price:g}")
     if max_price is not None:
         parts.append(f"最高价 ≤ ¥{max_price:g}")
+    max_publish_age_days = _filter_price(filters, "max_publish_age_days")
+    if max_publish_age_days is not None and max_publish_age_days > 0:
+        parts.append(f"发布 ≤ {max_publish_age_days:g} 天内")
     sort = normalize_xianyu_sort(filters.get("xianyu_sort"))
     if sort:
         parts.append(f"闲鱼排序「{XIANYU_SORT_LABELS.get(sort, sort)}」")
@@ -212,6 +244,10 @@ def describe_filters(filters: Any) -> str:
     if excluded:
         shown = "、".join(excluded[:6]) + (f" 等 {len(excluded)} 个" if len(excluded) > 6 else "")
         parts.append("排除 " + shown)
+    blocked_sellers = [str(name).strip() for name in (filters.get("exclude_sellers") or []) if str(name).strip()]
+    if blocked_sellers:
+        shown = "、".join(blocked_sellers[:3]) + (f" 等 {len(blocked_sellers)} 个" if len(blocked_sellers) > 3 else "")
+        parts.append("屏蔽卖家 " + shown)
     return "，".join(parts) if parts else "未设置筛选规则"
 
 
@@ -614,6 +650,18 @@ class CrawlerEngine:
         self._save_detail_verify_queue(queue)
         return added, stale_ids
 
+    def _persist_published_at(self, monitor_id: int, items: list[ListingDTO]) -> None:
+        """旧库数据没有发布时间：被筛掉的已解析结果也补写发布时间，以便按当前规则清理旧挂牌。"""
+        rows = [(dto.published_at, monitor_id, str(dto.platform_item_id)) for dto in items if dto.published_at]
+        if not rows:
+            return
+        with self.db.session() as conn:
+            conn.executemany(
+                "UPDATE listings SET published_at = ? WHERE monitor_id = ? AND platform_item_id = ? "
+                "AND status = 'active' AND (published_at IS NULL OR published_at = '')",
+                rows,
+            )
+
     def _requeue_detail_entries(self, entries: list[dict[str, Any]]) -> None:
         if not entries:
             return
@@ -937,9 +985,16 @@ class CrawlerEngine:
                         raw_sample.append(dto)
                 if source.requires_network:
                     latest_filters = self._fresh_monitor(monitor_id, monitor).get("filters")
-                    page_items, dropped = filter_listings(page_items, latest_filters)
+                    filter_now = self.now()
+                    page_items, dropped = filter_listings(page_items, latest_filters, filter_now)
                     if dropped:
                         filtered_out += dropped
+                        dropped_dtos = [
+                            dto
+                            for dto in result.items
+                            if filter_rejection_reason(dto, latest_filters, filter_now) is not None
+                        ]
+                        self._persist_published_at(monitor_id, dropped_dtos)
                         examples = explain_filter_rejections(result.items, latest_filters, limit=2)
                         ctx.log(
                             "info",
@@ -979,7 +1034,7 @@ class CrawlerEngine:
             items_list = list(collected.values())
             pruned_filtered = 0
             if source.requires_network:
-                items_list, late_filtered = filter_listings(items_list, latest_monitor.get("filters"))
+                items_list, late_filtered = filter_listings(items_list, latest_monitor.get("filters"), finished_at)
                 if late_filtered:
                     filtered_out += late_filtered
                     ctx.log(
@@ -987,7 +1042,9 @@ class CrawlerEngine:
                         f"巡检期间筛选规则已更新，按最新规则过滤掉 {late_filtered} 条已解析结果",
                     )
                 with self.db.session() as conn:
-                    pruned_filtered = prune_filtered_listings(conn, monitor_id, latest_monitor.get("filters"))
+                    pruned_filtered = prune_filtered_listings(
+                        conn, monitor_id, latest_monitor.get("filters"), finished_at
+                    )
                 if pruned_filtered:
                     ctx.log("info", f"按当前筛选规则清理 {pruned_filtered} 条不再符合条件的旧挂牌")
             monitor = latest_monitor

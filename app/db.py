@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS listings (
     favorite_price REAL,
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
+    published_at TEXT,
     price_changed_at TEXT,
     ended_at TEXT,
     ended_price REAL,
@@ -167,7 +168,14 @@ class Database:
     def init_schema(self) -> None:
         with self.session() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._ensure_listing_columns(conn)
             self._migrate_legacy_xianyu_ends(conn)
+
+    @staticmethod
+    def _ensure_listing_columns(conn: sqlite3.Connection) -> None:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(listings)")}
+        if "published_at" not in columns:
+            conn.execute("ALTER TABLE listings ADD COLUMN published_at TEXT")
 
     @staticmethod
     def _migrate_legacy_xianyu_ends(conn: sqlite3.Connection) -> None:

@@ -91,6 +91,7 @@
       meta.push(item.location ? '<span>' + esc(item.location) + '</span>' : '');
       meta.push('<span>' + (item.seller_name ? esc(item.seller_name) : '卖家未知') + '</span>');
       if (item.want_count) meta.push('<span>' + fmtInt(item.want_count) + ' 人想要</span>');
+      if (item.published_at) meta.push('<span title="闲鱼发布时间 ' + fmtFull(item.published_at) + '">发布于 ' + timeAgo(item.published_at) + '</span>');
       meta.push('<span title="首次发现 ' + fmtFull(item.first_seen_at) + '">上架 ' + timeAgo(item.first_seen_at) + '</span>');
     } else if (isExcluded) {
       meta.push('<span class="badge muted" title="已手动排除，不计入在售，后续巡检也不会加回">已手动排除</span>');
@@ -141,6 +142,9 @@
               : (isActive
                 ? '<button type="button" class="icon-btn" data-action="exclude-listing" data-id="' + item.id + '" title="手动排除：从在售中移除，后续巡检不再加回" aria-label="排除该挂牌">' + icon('ban') + '</button>'
                 : '')) +
+            (isActive && !isDemo && item.seller_name
+              ? '<button type="button" class="icon-btn" data-action="block-seller" data-id="' + item.id + '" title="屏蔽卖家「' + esc(item.seller_name) + '」：加入本监控项的屏蔽名单，并清理该卖家的在售挂牌" aria-label="屏蔽卖家">' + icon('user-x') + '</button>'
+              : '') +
             (isExcluded
               ? ''
               : '<button type="button" class="icon-btn star' + (item.is_favorite ? ' active' : '') + '" data-action="fav-listing" data-id="' + item.id + '" title="' + (item.is_favorite ? '取消收藏商品' : '收藏商品') + '" aria-label="收藏商品">' + icon('star') + '</button>') +
@@ -355,6 +359,30 @@
     };
   };
 
+  Radar.listingBlockSellerAction = function (opts) {
+    opts = opts || {};
+    return async function (el) {
+      var id = Number(el.getAttribute('data-id'));
+      if (el.disabled) return;
+      el.disabled = true;
+      try {
+        var res = await Radar.api.blockSeller(id);
+        var seller = (res && res.blocked_seller) || '';
+        var pruned = res && res.filtered_pruned ? Number(res.filtered_pruned) : 0;
+        Radar.toast(
+          '已屏蔽卖家「' + seller + '」' + (pruned ? '，清理了 ' + pruned + ' 条在售挂牌' : ''),
+          'success',
+          3200
+        );
+        if (opts.onChange) await opts.onChange(res, el);
+      } catch (err) {
+        Radar.toast(err.message || '屏蔽卖家失败', 'error', 4200);
+      } finally {
+        el.disabled = false;
+      }
+    };
+  };
+
   // ----------------------------------------------------------- split helper
   function splitKeywords(text) {
     var out = [];
@@ -563,7 +591,8 @@
     var quickSelected = Array.isArray(filters.xianyu_quick_filters) ? filters.xianyu_quick_filters : [];
     var hasPriceFilter = (filters.min_price !== null && filters.min_price !== undefined && filters.min_price !== '') ||
       (filters.max_price !== null && filters.max_price !== undefined && filters.max_price !== '');
-    var advancedActive = !!((filters.exclude_keywords && filters.exclude_keywords.length) || hasPriceFilter || xianyuSort || quickSelected.length);
+    var publishAgeVal = filters.max_publish_age_days !== null && filters.max_publish_age_days !== undefined && Number(filters.max_publish_age_days) > 0 ? filters.max_publish_age_days : '';
+    var advancedActive = !!((filters.exclude_keywords && filters.exclude_keywords.length) || (filters.exclude_sellers && filters.exclude_sellers.length) || hasPriceFilter || publishAgeVal !== '' || xianyuSort || quickSelected.length);
     var targetVal = m.target_price !== null && m.target_price !== undefined ? m.target_price : '';
     var interp = m.interval_minutes || (defaults && defaults.interval_minutes) || 30;
     var pages = m.max_pages || (defaults && defaults.max_pages) || 2;
@@ -595,6 +624,7 @@
             '<div class="field"><label for="mf-min">最低价</label><input class="input sm" id="mf-min" type="number" min="0" step="0.01" placeholder="不限" value="' + esc(filters.min_price !== null && filters.min_price !== undefined ? filters.min_price : '') + '"></div>' +
             '<div class="field"><label for="mf-max">最高价</label><input class="input sm" id="mf-max" type="number" min="0" step="0.01" placeholder="不限" value="' + esc(filters.max_price !== null && filters.max_price !== undefined ? filters.max_price : '') + '"></div>' +
             '<div class="field full"><span class="hint">价格区间会同时作为闲鱼网页版原生的「价格」筛选（priceRange）发送给搜索接口，并在本地再做一次严格校验；如果筛选后没有任何结果，巡检会失败并提示原因。不确定真实行情时请留空。</span></div>' +
+            '<div class="field full"><label for="mf-publish-age">最大发布天数</label><div class="input-suffix" style="max-width:220px"><input class="input" id="mf-publish-age" type="number" min="0" max="3650" step="1" placeholder="不限" value="' + esc(publishAgeVal) + '"><span>天</span></div><span class="hint">只保留近 N 天内发布的挂牌（按闲鱼搜索结果返回的发布时间判断），发布更早的旧链接在巡检写入前直接丢弃；留空或 0 表示不限制。</span></div>' +
             '<div class="field full"><label for="mf-sort">闲鱼原生排序</label><select class="select" id="mf-sort">' +
               XIANYU_SORT_OPTIONS.map(function (o) {
                 return '<option value="' + o[0] + '"' + (xianyuSort === o[0] ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
@@ -608,6 +638,9 @@
             '<div class="field full"><label>排除关键词（本地过滤）</label>' +
               chipInputHtml('mf-exclude', filters.exclude_keywords || [], '输入关键词后按回车或逗号添加，如：求购') +
               '<span class="hint">标题包含任意一个词就丢弃，例如排除「求购」「坏」「8G」。回车或逗号即生成胶囊，点 × 可移除。' + (source === 'xianyu' ? ' 保存后可在监控详情页用「AI 规则助手」审查挂牌并追加规则。' : '') + '</span></div>' +
+            '<div class="field full"><label>屏蔽卖家（本地过滤）</label>' +
+              chipInputHtml('mf-sellers', filters.exclude_sellers || [], '输入卖家昵称后按回车或逗号添加') +
+              '<span class="hint">卖家昵称命中名单就丢弃；在挂牌列表点「屏蔽卖家」按钮也会自动加到这里，并立即清理该卖家的在售挂牌。</span></div>' +
             '<div class="field full"><label>必须包含的关键词（可选，本地过滤）</label>' +
               chipInputHtml('mf-require', filters.required_keywords || [], '输入关键词后按回车或逗号添加，如：DDR5') +
               '<span class="hint">标题必须包含其中至少一个词，留空表示不限制。</span></div>' +
@@ -637,6 +670,8 @@
     if (minPrice !== null && minPrice < 0) throw new Error('筛选最低价不能为负数');
     if (maxPrice !== null && maxPrice < 0) throw new Error('筛选最高价不能为负数');
     if (minPrice !== null && maxPrice !== null && minPrice > maxPrice) throw new Error('筛选最低价不能高于最高价');
+    var publishAge = numOrNull('mf-publish-age');
+    if (publishAge !== null && (publishAge < 0 || publishAge > 3650)) throw new Error('最大发布天数需在 0 ~ 3650 天之间');
     return {
       name: name,
       keyword: keyword,
@@ -650,8 +685,10 @@
       filters: {
         required_keywords: Radar.chipValues(dialog.querySelector('#mf-require')),
         exclude_keywords: Radar.chipValues(dialog.querySelector('#mf-exclude')),
+        exclude_sellers: Radar.chipValues(dialog.querySelector('#mf-sellers')),
         min_price: minPrice,
         max_price: maxPrice,
+        max_publish_age_days: publishAge !== null && publishAge > 0 ? publishAge : null,
         xianyu_sort: val('mf-sort'),
         xianyu_quick_filters: Array.prototype.slice.call(dialog.querySelectorAll('input[name="mf-quick"]:checked')).map(function (el) { return el.value; })
       },
@@ -823,8 +860,10 @@
       var filters = {
         required_keywords: mergeKeywords(current.required_keywords, Radar.chipValues(dialog.querySelector('#ai-require'))),
         exclude_keywords: mergeKeywords(current.exclude_keywords, Radar.chipValues(dialog.querySelector('#ai-exclude'))),
+        exclude_sellers: Array.isArray(current.exclude_sellers) ? current.exclude_sellers : [],
         min_price: nextMin,
         max_price: nextMax,
+        max_publish_age_days: current.max_publish_age_days !== null && current.max_publish_age_days !== undefined ? current.max_publish_age_days : null,
         xianyu_sort: current.xianyu_sort || '',
         xianyu_quick_filters: Array.isArray(current.xianyu_quick_filters) ? current.xianyu_quick_filters : []
       };

@@ -35,6 +35,7 @@ class ListingDTO:
     location: str = ""
     condition: str = ""
     want_count: int = 0
+    published_at: str = ""
 
 
 @dataclass

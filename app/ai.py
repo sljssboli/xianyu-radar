@@ -506,7 +506,14 @@ def preview_filter_removals(
     removed: list[dict[str, Any]] = []
     removed_count = 0
     for row in listings:
-        dto = ListingDTO(str(row["id"]), str(row.get("title") or ""), float(row.get("price") or 0.0))
+        dto = ListingDTO(
+            str(row["id"]),
+            str(row.get("title") or ""),
+            float(row.get("price") or 0.0),
+            seller_name=str(row.get("seller_name") or ""),
+            seller_id=str(row.get("seller_id") or ""),
+            published_at=str(row.get("published_at") or ""),
+        )
         reason = filter_rejection_reason(dto, filters)
         if not reason:
             continue
