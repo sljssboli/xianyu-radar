@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import platform
@@ -406,6 +407,16 @@ class _NoCacheStaticFiles(StaticFiles):
         response = await super().get_response(path, scope)
         response.headers.setdefault("Cache-Control", "no-cache")
         return response
+
+
+def _static_asset_version(static_dir: Path) -> str:
+    """按 js/css 文件的修改时间和大小生成短版本号，文件变化后 index.html 里的 ?v= 随之变化。"""
+    digest = hashlib.sha1()
+    for path in sorted(static_dir.rglob("*")):
+        if path.is_file() and path.suffix in {".js", ".css"}:
+            stat = path.stat()
+            digest.update(f"{path.name}:{stat.st_mtime_ns}:{stat.st_size}".encode("utf-8"))
+    return digest.hexdigest()[:10]
 
 
 # ------------------------------------------------------------------ factory
@@ -1198,8 +1209,11 @@ def create_app(
     def index() -> Any:
         index_file = static_dir / "index.html"
         if index_file.exists():
-            return FileResponse(
-                index_file,
+            html = index_file.read_text(encoding="utf-8")
+            asset_version = _static_asset_version(static_dir)
+            html = re.sub(r"\?v=[0-9A-Za-z._-]+", f"?v={asset_version}", html)
+            return Response(
+                html,
                 media_type="text/html; charset=utf-8",
                 headers={"Cache-Control": "no-cache"},
             )

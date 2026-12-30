@@ -18,6 +18,11 @@ def test_static_site_and_health(client):
     assert "闲鱼行情雷达" in html
     assert "/static/core.js" in html and "/static/pages-main.js" in html
     assert 'href="#/runs"' in html
+    # 静态资源版本号按文件内容自动生成，升级后浏览器不会继续用旧 JS
+    import re as _re
+
+    assert _re.search(r"/static/components\.js\?v=[0-9a-f]{10}", html)
+    assert "?v=1.0.13" not in html
 
     for path, expected in [
         ("/manifest.webmanifest", "闲鱼行情雷达"),
